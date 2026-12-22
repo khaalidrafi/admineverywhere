@@ -41,7 +41,7 @@ Layout:
 
 | Path | What it is |
 |---|---|
-| `plugin/src/admineverywhere/` | The Django plugin source (branding, schema tooling, agent embed, runtime API). The `.md` files beside the code are living design docs (rbac, custom-actions, django-parity, order-lifecycle...) — read the relevant one before touching that area. |
+| `plugin/src/admineverywhere/` | The Django plugin source (branding, schema tooling, optional `mcp_oauth` app, stdio/HTTP `build_mcp`, runtime API). The `.md` files beside the code are living design docs (rbac, custom-actions, django-parity, order-lifecycle...) — read the relevant one before touching that area. |
 | `plugin/tests/` | The plugin's Python test suite. |
 | `app/src/` | The Svelte 5 client: `pages/`, `components/`, `widgets/`, `actions/`, `ai/` (the assistant), `onboarding/`, `lib/`. |
 | `app/brands/` | Brand definitions (e.g. `minimal-light/brand.json`). |
