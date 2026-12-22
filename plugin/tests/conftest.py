@@ -35,6 +35,7 @@ DEMO_RIG_MODULES = {
     # build_mcp generates from the project's OpenAPI document, so its tests
     # need core.urls (the /api/ router) + the demo SPECTACULAR policy.
     "test_build_mcp",
+    "test_mcp_http",
     # build_cli generates from the same document for the same reason.
     "test_build_cli",
     # build_admin --targets mcp,emacs shells into those commands, which
@@ -78,9 +79,11 @@ def pytest_configure():
             INSTALLED_APPS=[
                 "django.contrib.contenttypes",
                 "django.contrib.auth",
+                "django.contrib.sessions",
                 "rest_framework",
                 "rest_framework.authtoken",
                 "admineverywhere",
+                "admineverywhere.mcp_oauth",
                 # FR-R001 demo rig: shop app + DRF schema/docs stack
                 "drf_spectacular",
                 "corsheaders",
@@ -88,6 +91,11 @@ def pytest_configure():
             ],
             DATABASES={"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}},
             ROOT_URLCONF="admineverywhere.urls",
+            MIDDLEWARE=[
+                "django.contrib.sessions.middleware.SessionMiddleware",
+                "django.middleware.csrf.CsrfViewMiddleware",
+                "django.contrib.auth.middleware.AuthenticationMiddleware",
+            ],
             USE_TZ=True,
         )
         django.setup()
