@@ -81,6 +81,8 @@ def pytest_configure():
                 "rest_framework",
                 "rest_framework.authtoken",
                 "admineverywhere",
+                "admineverywhere.team_chat",
+                "admineverywhere.push_fcm",
                 # FR-R001 demo rig: shop app + DRF schema/docs stack
                 "drf_spectacular",
                 "corsheaders",
