@@ -5,9 +5,11 @@
 <script lang="ts">
   /** Team Chat — shared group bridge backed by the optional team_chat module.
    *
-   *  Polls GET /chat/messages/?sync=1 every 10 seconds while visible (no
-   *  Event URL or Encrypt Key required for v1) and sends messages via
-   *  POST /chat/messages/. Direct deep-link route: #/chat.
+   *  Optimized for Lark Starter plan API quotas:
+   *  - Polls every 60s by default (and adapts to server next_poll_after_seconds).
+   *  - Pauses polling while the tab is hidden; resumes only when cooldown elapsed.
+   *  - Uses incremental after_id fetching so payloads stay small.
+   *  Direct deep-link route: #/chat.
    */
   import { onMount, tick } from "svelte";
   import { get } from "svelte/store";
@@ -26,7 +28,8 @@
     created_at: string;
   }
 
-  const POLL_MS = 10_000;
+  const DEFAULT_POLL_MS = 60_000;
+  const MIN_POLL_MS = 30_000;
 
   let messages = $state<ChatMessage[]>([]);
   let draft = $state("");
@@ -35,6 +38,10 @@
   let sending = $state(false);
   let error = $state("");
   let scroller: HTMLDivElement | undefined = $state();
+  let pollTimer: ReturnType<typeof setTimeout> | undefined;
+  let lastFetchAt = 0;
+  let pollDelayMs = DEFAULT_POLL_MS;
+  let destroyed = false;
 
   function chatUrl(path: string): string {
     const base = effectiveConfig().apiUrl.replace(/\/+$/, "");
@@ -68,13 +75,29 @@
     if (scroller) scroller.scrollTop = scroller.scrollHeight;
   }
 
+  function scheduleNextPoll(delayMs = pollDelayMs) {
+    if (pollTimer) clearTimeout(pollTimer);
+    if (destroyed) return;
+    pollTimer = setTimeout(() => {
+      if (document.visibilityState === "visible") {
+        void loadMessages(true, true);
+      } else {
+        scheduleNextPoll(pollDelayMs);
+      }
+    }, Math.max(MIN_POLL_MS, delayMs));
+  }
+
   async function loadMessages(sync = true, quiet = false) {
     if (!quiet) {
       if (messages.length === 0) loading = true;
       else syncing = true;
     }
     try {
-      const qs = sync ? "?sync=1" : "";
+      const params = new URLSearchParams();
+      if (sync) params.set("sync", "1");
+      const lastId = messages.length > 0 ? messages[messages.length - 1].id : null;
+      if (lastId !== null) params.set("after_id", String(lastId));
+      const qs = params.toString() ? `?${params.toString()}` : "";
       const resp = await fetch(chatUrl(`/chat/messages/${qs}`), {
         headers: authHeaders(),
       });
@@ -87,10 +110,22 @@
         if (!quiet) handleApiError(new Error(msg));
         return;
       }
-      const prevLen = messages.length;
-      messages = Array.isArray(body?.results) ? body.results : [];
+      lastFetchAt = Date.now();
+      if (typeof body?.next_poll_after_seconds === "number" && body.next_poll_after_seconds > 0) {
+        pollDelayMs = Math.max(MIN_POLL_MS, body.next_poll_after_seconds * 1000);
+      }
+      const incoming: ChatMessage[] = Array.isArray(body?.results) ? body.results : [];
+      if (lastId !== null && incoming.length > 0) {
+        const existingIds = new Set(messages.map((m) => m.id));
+        const merged = [...messages, ...incoming.filter((m) => !existingIds.has(m.id))];
+        const grew = merged.length > messages.length;
+        messages = merged;
+        if (grew) await scrollToBottom();
+      } else if (lastId === null) {
+        messages = incoming;
+        if (incoming.length > 0) await scrollToBottom();
+      }
       error = "";
-      if (messages.length > prevLen) await scrollToBottom();
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Could not load chat messages";
       error = msg;
@@ -98,6 +133,7 @@
     } finally {
       loading = false;
       syncing = false;
+      scheduleNextPoll(pollDelayMs);
     }
   }
 
@@ -134,14 +170,20 @@
     }
   }
 
+  function onVisibilityChange() {
+    if (document.visibilityState === "visible" && Date.now() - lastFetchAt >= pollDelayMs) {
+      void loadMessages(true, true);
+    }
+  }
+
   onMount(() => {
     void loadMessages(true, false);
-    const timer = setInterval(() => {
-      if (document.visibilityState === "visible") {
-        void loadMessages(true, true);
-      }
-    }, POLL_MS);
-    return () => clearInterval(timer);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      destroyed = true;
+      if (pollTimer) clearTimeout(pollTimer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   });
 </script>
 

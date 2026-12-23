@@ -16,10 +16,27 @@ Enable only these scopes on the Lark Custom App:
 - `contact:contact.base:readonly`
 - `contact:user.base:readonly`
 
-No Event URL or Encrypt Key is required for v1. The admin UI (`#/chat`) polls
-`GET /chat/messages/?sync=1` every 10 seconds while visible. A WebSocket
-long-connection worker can be added later without changing the database models
-or HTTP API.
+No Event URL or Encrypt Key is required for v1. A WebSocket long-connection
+worker can be added later without changing the database models or HTTP API.
+
+## Starter-Plan Quota Optimizations
+
+To stay well within Lark Starter plan OpenAPI request limits:
+
+- **Shared `tenant_access_token` cache**: cached in Django's `cache` (refreshed
+  5 minutes before expiry) so requests do not mint a new auth token per call.
+- **Shared sync cooldown**: `LARK_SYNC_MIN_INTERVAL_SECONDS` (default `60`s)
+  ensures multiple open admin tabs share one upstream `list_messages` poll and
+  serve stored DB messages during the cooldown window.
+- **Incremental `start_time` cursor & smaller pages**: subsequent polls pass
+  `start_time` (newest stored timestamp minus 5s overlap) with
+  `LARK_SYNC_PAGE_SIZE` (default `20`).
+- **Rate-limit backoff**: HTTP `429` or Lark error code `99991400` triggers a
+  temporary backoff (`LARK_BACKOFF_SECONDS`, default `120`s) instead of
+  retrying aggressively.
+- **Adaptive client polling**: `#/chat` polls every 60s by default (honoring
+  `next_poll_after_seconds`), pauses while the tab is hidden, and sends
+  `after_id` for compact incremental responses.
 
 ## Server Setup
 
@@ -32,6 +49,9 @@ or HTTP API.
    - `LARK_APP_SECRET`
    - `LARK_CHAT_ID`
    - Optional: `LARK_BASE_URL` (defaults to `https://open.larksuite.com`)
+   - Optional: `LARK_SYNC_MIN_INTERVAL_SECONDS` (default `60`)
+   - Optional: `LARK_SYNC_PAGE_SIZE` (default `20`, max `50`)
+   - Optional: `LARK_BACKOFF_SECONDS` (default `120`)
 
 ## Staff User Mapping (`ou_...`)
 

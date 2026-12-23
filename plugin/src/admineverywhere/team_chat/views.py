@@ -39,7 +39,7 @@ def _require_staff(request):
 
 @csrf_exempt
 def messages_view(request, lark_factory=None, on_message_notify=None):
-    """GET: list messages (optional ?sync=1). POST: send message via Lark bot."""
+    """GET: list messages (optional ?sync=1, throttled). POST: send via Lark bot."""
     user, err = _require_staff(request)
     if err is not None:
         return err
@@ -47,12 +47,17 @@ def messages_view(request, lark_factory=None, on_message_notify=None):
     chat_id = lark_client.configured_chat_id()
 
     if request.method == "GET":
+        synced = False
         if request.GET.get("sync") == "1" and chat_id:
             client = lark_factory() if callable(lark_factory) else lark_client.LarkClient()
             try:
-                lark_client.sync_incoming_messages(
-                    chat_id=chat_id, client=client, on_new_message=on_message_notify,
+                result = lark_client.sync_incoming_messages(
+                    chat_id=chat_id,
+                    client=client,
+                    on_new_message=on_message_notify,
+                    respect_cooldown=True,
                 )
+                synced = result is not None
             except RuntimeError as exc:
                 return JsonResponse({"errors": [str(exc)]}, status=502)
 
@@ -67,7 +72,12 @@ def messages_view(request, lark_factory=None, on_message_notify=None):
         except ValueError:
             limit = 100
         rows = list(qs.order_by("created_at", "id")[:limit])
-        return JsonResponse({"results": [_serialize_message(r) for r in rows]})
+        next_poll = lark_client.next_poll_after_seconds(chat_id) if chat_id else 60
+        return JsonResponse({
+            "results": [_serialize_message(r) for r in rows],
+            "synced": synced,
+            "next_poll_after_seconds": next_poll,
+        })
 
     if request.method == "POST":
         if not chat_id:
@@ -87,6 +97,8 @@ def messages_view(request, lark_factory=None, on_message_notify=None):
         client = lark_factory() if callable(lark_factory) else lark_client.LarkClient()
         try:
             resp = client.send_group_message(chat_id, formatted)
+        except lark_client.LarkRateLimitError as exc:
+            return JsonResponse({"errors": [str(exc)]}, status=429)
         except RuntimeError as exc:
             return JsonResponse({"errors": [str(exc)]}, status=502)
         lark_msg_id = str((resp.get("data") or {}).get("message_id") or "").strip() or None
