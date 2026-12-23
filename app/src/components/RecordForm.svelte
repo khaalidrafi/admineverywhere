@@ -8,6 +8,9 @@
   import { app, effectiveConfig, handleApiError, toast } from "../lib/stores";
   import { ApiError, createRecord, fetchAllRecords, fieldErrors, updateRecord } from "../lib/api";
   import Icon from "./Icon.svelte";
+  import MediaEditor from "./MediaEditor.svelte";
+  import MediaLightbox from "./MediaLightbox.svelte";
+  import { isImageUrl } from "../lib/mediaUrl";
   import { toISOOrNull } from "../lib/utils";
   import type { FieldSpec, ModelSpec, RecordRow } from "../lib/types";
 
@@ -16,11 +19,13 @@
     record = null,
     onclose,
     onsaved,
+    onmediaupdated,
   }: {
     model: ModelSpec;
     record?: RecordRow | null;
     onclose: () => void;
     onsaved: () => void;
+    onmediaupdated?: () => void;
   } = $props();
 
   const editable = $derived(model.fields.filter((f) => !f.readOnly && f.type !== "json"));
@@ -30,6 +35,15 @@
   let busy = $state(false);
   let fkOptions = $state<Record<string, RecordRow[]>>({});
   let fkLoading = $state<Record<string, boolean>>({});
+  let lightbox = $state<{ src: string; alt: string } | null>(null);
+
+  const hasMedia = $derived(
+    Boolean(
+      (model.mediaUploadActions && model.mediaUploadActions.length > 0) ||
+      model.gallery ||
+      model.publicGalleryField,
+    ),
+  );
 
   function initValues() {
     const v: Record<string, any> = {};
@@ -179,7 +193,7 @@
   }
 </script>
 
-<svelte:window onkeydown={(e) => e.key === "Escape" && onclose()} />
+<svelte:window onkeydown={(e) => e.key === "Escape" && !lightbox && onclose()} />
 
 <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
      onclick={(e) => e.target === e.currentTarget && onclose()}>
@@ -245,6 +259,11 @@
             <input id={`f-${f.name}`} class="input" type="text"
                    maxlength={f.maxLength ?? undefined}
                    placeholder={fieldPlaceholder(f)} bind:value={values[f.name]} />
+            {#if isImageUrl(values[f.name])}
+              <button type="button" class="mt-2 block overflow-hidden rounded-lg border border-text/15 transition hover:border-primary" title="Tap to zoom image" onclick={() => (lightbox = { src: String(values[f.name]), alt: f.name.replace(/_/g, " ") })}>
+                <img src={String(values[f.name])} alt={f.name.replace(/_/g, " ")} class="h-24 w-24 object-cover" loading="lazy" />
+              </button>
+            {/if}
           {/if}
 
           {#if errors[f.name]}
@@ -253,6 +272,12 @@
         </div>
       {/each}
     </div>
+
+    {#if record?.id !== undefined && hasMedia}
+      <div class="mt-5 border-t border-text/10 pt-4">
+        <MediaEditor {model} {record} onupdated={onmediaupdated} />
+      </div>
+    {/if}
 
     <div class="mt-6 flex justify-end gap-3">
       <button type="button" class="btn btn-ghost" onclick={onclose}>Cancel</button>
@@ -264,3 +289,7 @@
     </div>
   </form>
 </div>
+
+{#if lightbox}
+  <MediaLightbox src={lightbox.src} alt={lightbox.alt} onclose={() => (lightbox = null)} />
+{/if}

@@ -193,6 +193,19 @@
     void load();
   }
 
+  function onMediaUpdated() {
+    void load();
+    if (model && editing?.id !== undefined) {
+      const activeModel = model;
+      const activeId = editing.id;
+      retrieveRecord(effectiveConfig(), get(app).token || null, activeModel, activeId)
+        .then((fresh) => {
+          if (editing?.id === activeId && model?.id === activeModel.id) editing = fresh;
+        })
+        .catch(() => {});
+    }
+  }
+
   function clearSearch() {
     searchInput = "";
     onSearch("");
@@ -577,6 +590,6 @@
   {/if}
 
   {#if formOpen}
-    <RecordForm {model} record={editing} onclose={() => (formOpen = false)} onsaved={onSaved} />
+    <RecordForm {model} record={editing} onclose={() => (formOpen = false)} onsaved={onSaved} onmediaupdated={onMediaUpdated} />
   {/if}
 {/if}

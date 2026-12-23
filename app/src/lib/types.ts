@@ -25,6 +25,27 @@ export interface FieldSpec {
   format?: string;
 }
 
+export interface MediaUploadAction {
+  /** action path segment, e.g. "upload_image" */
+  name: string;
+  label: string;
+  /** POST path template containing {id}, e.g. "/api/items/{id}/upload_image/" */
+  path: string;
+  /** multipart form field name, e.g. "image" or "files" */
+  fileField: string;
+  /** true when the schema declares an array of binary items */
+  multiple: boolean;
+}
+
+export interface MediaGallerySpec {
+  /** POST path template to append gallery images */
+  uploadPath: string;
+  fileField: string;
+  multiple: boolean;
+  /** optional DELETE path template for removing one gallery item */
+  deletePath?: string;
+}
+
 export interface ModelSpec {
   /** url segment, e.g. "products" */
   id: string;
@@ -54,6 +75,12 @@ export interface ModelSpec {
    *  sortable headers and the client never sends one (evidence law, same
    *  rule as exportPath/transitionPath). */
   ordering?: boolean;
+  /** schema-discovered multipart/form-data POST <detailPath><action>/ uploads */
+  mediaUploadActions?: MediaUploadAction[];
+  /** schema-discovered gallery upload (+ optional item DELETE) contract */
+  gallery?: MediaGallerySpec;
+  /** schema-discovered response array field used as a read fallback for previews */
+  publicGalleryField?: string;
 }
 
 export interface AdminSchema {
