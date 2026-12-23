@@ -1,6 +1,8 @@
 <script lang="ts">
   /** Schema-driven table: first 6 fields as columns, edit/delete + drop-in actions. */
   import Icon from "./Icon.svelte";
+  import MediaLightbox from "./MediaLightbox.svelte";
+  import { extractGalleryItems, isImageUrl } from "../lib/mediaUrl";
   import { formatCell } from "../lib/utils";
   import type { FieldSpec, ModelSpec, RecordRow } from "../lib/types";
   import { getLegalTransitions, getStatusField, lifecycleAvailable } from "../lib/statusTransitions";
@@ -66,6 +68,7 @@
   /** Bulk selection holds ids, not row objects, so a page reload cannot leave
    *  a stale row reference behind — selectedRows re-reads from the live rows. */
   let selectedIds = $state<Set<string | number>>(new Set());
+  let lightbox = $state<{ src: string; alt: string } | null>(null);
   const selectedRows = $derived(rows.filter((row) => row.id !== undefined && selectedIds.has(row.id)));
   const allSelected = $derived(rows.length > 0 && selectedRows.length === rows.length);
   /** Selection lights with registered bulk actions OR the generic
@@ -255,9 +258,27 @@
     </span>
   {:else if col.type === "fk"}
     <span class="text-text/60" title="foreign key">#{formatCell(value)}</span>
+  {:else if isImageUrl(value)}
+    <button type="button" class="block overflow-hidden rounded border border-text/10 transition hover:border-primary" title="Tap to zoom image" onclick={(e) => { e.stopPropagation(); lightbox = { src: value, alt: col.name.replace(/_/g, " ") }; }}>
+      <img src={value} alt={col.name.replace(/_/g, " ")} class="size-10 object-cover" loading="lazy" />
+    </button>
+  {:else if Array.isArray(value) && extractGalleryItems(value).length > 0}
+    {@const galleryItems = extractGalleryItems(value)}
+    <div class="flex items-center gap-1">
+      {#each galleryItems.slice(0, 3) as item, i (item.id ?? item.url)}
+        <button type="button" class="block overflow-hidden rounded border border-text/10 transition hover:border-primary" title={item.alt ?? "Tap to zoom image"} onclick={(e) => { e.stopPropagation(); lightbox = { src: item.url, alt: item.alt ?? `${col.name} #${i + 1}` }; }}>
+          <img src={item.url} alt={item.alt ?? `${col.name} #${i + 1}`} class="size-9 object-cover" loading="lazy" />
+        </button>
+      {/each}
+      {#if galleryItems.length > 3}<span class="text-xs text-text/50">+{galleryItems.length - 3}</span>{/if}
+    </div>
   {:else if col.name === model.labelField}
     <span class="font-medium text-primary">{formatCell(value)}</span>
   {:else}
     <span class="text-text/80">{formatCell(value)}</span>
   {/if}
 {/snippet}
+
+{#if lightbox}
+  <MediaLightbox src={lightbox.src} alt={lightbox.alt} onclose={() => (lightbox = null)} />
+{/if}

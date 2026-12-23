@@ -93,6 +93,9 @@ class Command(BaseCommand):
         parser.add_argument("--github-client-id", default=None,
                             help="PUBLIC GitHub OAuth app client id for the Updates "
                                  "screen's device-flow authorization.")
+        parser.add_argument("--app-id", default=None,
+                            help="Reverse-DNS identifier overriding brand.json appId "
+                                 "(patches tauri.conf.json identifier).")
 
     def handle(self, *args, **options):
         from pathlib import Path
@@ -107,6 +110,7 @@ class Command(BaseCommand):
                 csp_connect_origins=options.get("csp_connect_origin"),
                 update_repo=options.get("update_repo"),
                 github_client_id=options.get("github_client_id"),
+                app_id=options.get("app_id"),
             )
         except FileNotFoundError as exc:
             raise CommandError(str(exc)) from exc
@@ -124,6 +128,8 @@ class Command(BaseCommand):
                 f"  csp connect-src -> {summary['csp_api_host']}"))
         for origin in summary.get("csp_connect_origins", []):
             self.stdout.write(self.style.SUCCESS(f"  csp connect-src + {origin}"))
+        if summary.get("app_id"):
+            self.stdout.write(self.style.SUCCESS(f"  app id -> {summary['app_id']}"))
 
         try:
             targets = parse_targets(options["targets"], options["build"])

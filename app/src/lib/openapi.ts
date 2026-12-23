@@ -11,7 +11,7 @@ Heuristics, deliberately MVP:
 - forms are driven by <Model>Request components; response <Model> adds
   readOnly fields (id, created_at)
 */
-import type { AdminSchema, FieldSpec, FieldType, ModelSpec } from "./types";
+import type { AdminSchema, FieldSpec, FieldType, MediaGallerySpec, MediaUploadAction, ModelSpec } from "./types";
 
 export function singularize(seg: string): string {
   // "categories" -> "category"; keep "status"/"bus" (u before final s)
@@ -158,6 +158,86 @@ function responseSchemaFor(doc: any, pathItem: any): any {
 
 const LABEL_CANDIDATES = ["name", "title", "label", "username", "email", "slug", "code"];
 
+
+function multipartFileInfo(doc: any, op: any): { fileField: string; multiple: boolean } | null {
+  const rawSchema = op?.requestBody?.content?.["multipart/form-data"]?.schema;
+  if (!rawSchema) return null;
+  const schema = deref(doc, rawSchema);
+  const props = schema?.properties;
+  if (!props || typeof props !== "object") return null;
+  for (const [name, rawProp] of Object.entries<any>(props)) {
+    const prop = deref(doc, rawProp);
+    if (prop?.type === "string" && prop?.format === "binary") {
+      return { fileField: name, multiple: false };
+    }
+    if (prop?.type === "array") {
+      const items = deref(doc, prop.items);
+      if (items?.type === "string" && items?.format === "binary") {
+        return { fileField: name, multiple: true };
+      }
+    }
+  }
+  return null;
+}
+
+function discoverMedia(doc: any, paths: Record<string, any>, detailPath: string, resProps: Record<string, any>): {
+  mediaUploadActions?: MediaUploadAction[];
+  gallery?: MediaGallerySpec;
+  publicGalleryField?: string;
+} {
+  const mediaUploadActions: MediaUploadAction[] = [];
+  let gallery: MediaGallerySpec | undefined;
+
+  for (const [p, item] of Object.entries<any>(paths)) {
+    if (!p.startsWith(detailPath) || p === detailPath) continue;
+    const suffix = p.slice(detailPath.length);
+    const segMatch = suffix.match(/^([^/{]+)\/$/);
+    if (!segMatch || !item?.post) continue;
+    const info = multipartFileInfo(doc, item.post);
+    if (!info) continue;
+    const action = segMatch[1];
+    if (/gallery|images|photos|media/i.test(action) && !gallery) {
+      let deletePath: string | undefined;
+      for (const [dp, ditem] of Object.entries<any>(paths)) {
+        if (dp.startsWith(p) && dp !== p && ditem?.delete) {
+          deletePath = dp;
+          break;
+        }
+      }
+      gallery = {
+        uploadPath: p,
+        fileField: info.fileField,
+        multiple: info.multiple,
+        ...(deletePath ? { deletePath } : {}),
+      };
+    } else {
+      mediaUploadActions.push({
+        name: action,
+        label: titleCase(action.replace(/[-_]/g, " ")),
+        path: p,
+        fileField: info.fileField,
+        multiple: info.multiple,
+      });
+    }
+  }
+
+  let publicGalleryField: string | undefined;
+  for (const [name, rawProp] of Object.entries<any>(resProps ?? {})) {
+    if (!/gallery|images|photos|media/i.test(name)) continue;
+    const prop = deref(doc, rawProp);
+    if (prop?.type === "array") {
+      publicGalleryField = name;
+      break;
+    }
+  }
+
+  return {
+    ...(mediaUploadActions.length > 0 ? { mediaUploadActions } : {}),
+    ...(gallery ? { gallery } : {}),
+    ...(publicGalleryField ? { publicGalleryField } : {}),
+  };
+}
+
 export function normalizeOpenAPI(doc: any): AdminSchema {
   const paths: Record<string, any> = doc?.paths ?? {};
   const models: ModelSpec[] = [];
@@ -247,6 +327,7 @@ export function normalizeOpenAPI(doc: any): AdminSchema {
       ...(serverTransition ? { transitionPath: serverTransition } : {}),
       ...(serverHistory ? { historyPath: serverHistory } : {}),
       ...(serverOrdering ? { ordering: true } : {}),
+      ...discoverMedia(doc, paths, detailPath, res.properties ?? {}),
     });
   }
 
