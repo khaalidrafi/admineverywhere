@@ -54,6 +54,8 @@ API_HOST_PLACEHOLDER = "https://API_HOST"
 # (labels of letters/digits/hyphens) + optional port. Enforced on top of
 # explicit localhost/loopback rejection below — defense in depth, since
 # this string goes straight into the production CSP.
+APP_ID_RE = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$")
+
 API_HOST_RE = re.compile(
     r"^https://[a-z0-9]([a-z0-9-]*[a-z0-9])?"
     r"(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+"
@@ -64,7 +66,7 @@ API_HOST_RE = re.compile(
 # schema is CLOSED. Every key must be known and correctly typed; anything
 # else is a config error and must fail loudly, not be silently ignored.
 ALLOWED_KEYS = frozenset(REQUIRED_KEYS + ["tagline", "logo", "favicon",
-                                          "icon", "loaderVideo"])
+                                          "icon", "loaderVideo", "appId"])
 ALLOWED_COLOR_KEYS = frozenset(REQUIRED_COLORS)
 TAGLINE_MAX = 140      # tagline is UI chrome, not a paragraph
 ASSET_PATH_MAX = 200   # logo/favicon live next to brand.json in the repo
@@ -229,6 +231,13 @@ def validate_brand(brand: dict) -> list[str]:
     if not isinstance(font, str) or not SAFE_FONT_RE.match(font.strip()):
         errors.append(f"font: must be a plain Google Font name like 'Inter' (got {font!r})")
 
+    app_id = brand.get("appId")
+    if app_id is not None:
+        try:
+            normalize_app_id(app_id)
+        except ValueError as exc:
+            errors.append(str(exc))
+
     return errors
 
 
@@ -332,6 +341,19 @@ def render_css(brand: dict) -> str:
 # script-src 'self' is untouched: execution stays locked, only egress for
 # these two known brand origins widens. Pinned by TestProdCspBrandOrigins.
 # ---------------------------------------------------------------------------
+
+def normalize_app_id(app_id: str) -> str:
+    """Validate a reverse-DNS Android applicationId / Tauri identifier."""
+    if not isinstance(app_id, str) or not app_id.strip():
+        raise ValueError("appId: must be a reverse-DNS identifier like 'com.example.admin'")
+    cleaned = app_id.strip()
+    if not APP_ID_RE.match(cleaned):
+        raise ValueError(
+            "appId: must be lowercase reverse-DNS (letters, digits, underscores) "
+            f"like 'com.example.admin' (got {app_id!r})"
+        )
+    return cleaned
+
 
 def normalize_api_host(api_host: str) -> str:
     """Validate + normalize the deployed API origin for the production CSP.
@@ -499,7 +521,8 @@ def inject_brand(app_dir: str | Path, brand_path: str | Path,
                  api_host: str | None = None,
                  csp_connect_origins: list[str] | None = None,
                  update_repo: str | None = None,
-                 github_client_id: str | None = None) -> dict:
+                 github_client_id: str | None = None,
+                 app_id: str | None = None) -> dict:
     """Apply a brand to the thin-client app directory.
 
     Writes:  public/brand.css, public/brand.json (normalized asset paths),
@@ -527,6 +550,8 @@ def inject_brand(app_dir: str | Path, brand_path: str | Path,
     # substitution itself happens at the tauri.conf patching step below).
     if api_host is not None:
         normalize_api_host(api_host)
+    if app_id is not None:
+        app_id = normalize_app_id(app_id)
     for raw in csp_connect_origins or []:
         normalize_api_host(raw)
 
@@ -577,6 +602,10 @@ def inject_brand(app_dir: str | Path, brand_path: str | Path,
     # The icon is build-time-only (launcher/installer pixels): consumed by
     # `tauri icon` below, never shipped to the client brand.
     out_brand.pop("icon", None)
+    resolved_app_id = app_id if app_id is not None else brand.get("appId")
+    if resolved_app_id is not None:
+        resolved_app_id = normalize_app_id(resolved_app_id)
+        out_brand["appId"] = resolved_app_id
 
     # 3. brand.json for runtime reads (appName, tagline, logo path, font)
     brand_json_path = _jailed(pub, "brand.json", "brand.json")
@@ -647,6 +676,8 @@ def inject_brand(app_dir: str | Path, brand_path: str | Path,
         conf_target = _jailed(app / "src-tauri", "tauri.conf.json", "tauri.conf.json")
         conf = json.loads(conf_target.read_text())
         conf["productName"] = brand["appName"]
+        if resolved_app_id is not None:
+            conf["identifier"] = resolved_app_id
         windows = conf.get("app", {}).get("windows", [])
         if windows:
             windows[0]["title"] = brand["appName"]
@@ -659,4 +690,4 @@ def inject_brand(app_dir: str | Path, brand_path: str | Path,
 
     return {"written": written, "copied": copied, "patched": patched,
             "skipped": skipped, "csp_api_host": substituted,
-            "csp_connect_origins": csp_appended}
+            "csp_connect_origins": csp_appended, "app_id": resolved_app_id}
