@@ -100,7 +100,11 @@ brand-agnostic: no product name, no palette literal, no baked-in app id.
   10 minutes); a Tauri/emulator host pastes the code or URL into the modal.
 - **Host secret**: pass `appSecret` for a direct exchange, or omit it and
   point `tokenUrl`/`userInfoUrl` at a host backend so the secret stays server
-  side.
+  side. Endpoint overrides require `https://` (`http://` allowed only for
+  loopback hosts), redirect URIs reject unsafe schemes (`javascript:`, `data:`,
+  `vbscript:`, `file:`), state checks use constant-time compare, and the modal
+  completes a redirect callback before minting a new pending PKCE state, then
+  strips OAuth query params from `location`.
 
 ## Developing
 

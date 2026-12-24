@@ -668,3 +668,107 @@ describe("proxy exchange (no secret on the client)", () => {
     expect(session.name).toBe("Proxy");
   });
 });
+
+describe("security hardening regressions", () => {
+  it("rejects dangerous redirectUri schemes", async () => {
+    await expect(createLarkOAuthStart("cli_test", "javascript:alert(1)")).rejects.toThrow(/Disallowed OAuth redirect URI/);
+    await expect(createLarkOAuthStart("cli_test", "data:text/html,hi")).rejects.toThrow(/Disallowed OAuth redirect URI/);
+  });
+
+  it("requires https:// for tokenUrl and userInfoUrl overrides (allowing localhost)", async () => {
+    const transport: LarkTransport = async () =>
+      jsonResp({ code: 0, access_token: "u", expires_in: 7200 });
+    await expect(
+      exchangeLarkCode(
+        { appId: "cli_test", tokenUrl: "http://evil.example/token" },
+        "code-1",
+        REDIRECT,
+        "ver",
+        { transport },
+      ),
+    ).rejects.toThrow(/https:\/\//);
+
+    const localTransport: LarkTransport = async (url) =>
+      url.includes("/profile")
+        ? jsonResp({ code: 0, data: { open_id: "ou_local", name: "Local" } })
+        : jsonResp({ code: 0, access_token: "u-local", expires_in: 7200 });
+    const session = await exchangeLarkCode(
+      {
+        appId: "cli_test",
+        tokenUrl: "http://localhost:8000/token",
+        userInfoUrl: "http://127.0.0.1:8000/profile",
+      },
+      "code-1",
+      REDIRECT,
+      "ver",
+      { transport: localTransport },
+    );
+    expect(session.openId).toBe("ou_local");
+  });
+
+  it("rejects a profile response missing open_id and persists nothing", async () => {
+    await clearLarkAuth();
+    const transport: LarkTransport = async (url) =>
+      url.endsWith("/user_info")
+        ? jsonResp({ code: 0, data: { name: "Ghost" } })
+        : jsonResp({ code: 0, access_token: "u-ghost", expires_in: 7200 });
+    await expect(
+      exchangeLarkCode({ appId: "cli_test" }, "code-1", REDIRECT, "ver", { transport }),
+    ).rejects.toThrow(/missing open_id/);
+    expect(await loadLarkSession()).toBeNull();
+  });
+
+  it("guards non-positive or invalid expires_in values", async () => {
+    const transport: LarkTransport = async (url) =>
+      url.endsWith("/user_info")
+        ? jsonResp({ code: 0, data: { open_id: "ou_exp", name: "Exp" } })
+        : jsonResp({ code: 0, access_token: "u-exp", expires_in: "not-a-number" });
+    const session = await exchangeLarkCode(
+      { appId: "cli_test" },
+      "code-1",
+      REDIRECT,
+      "ver",
+      { transport, now: 1_000_000 },
+    );
+    expect(session.expiresAt).toBe(1_000_000 + 7200 * 1000);
+  });
+
+  it("clears pending PKCE on error callback with matching state, keeps it on mismatch", async () => {
+    savePendingStart({
+      authorizeUrl: "https://accounts.larksuite.com/open-apis/authen/v1/authorize",
+      state: "st-keep",
+      codeVerifier: "ver-keep",
+      redirectUri: REDIRECT,
+    });
+    await expect(
+      completeLarkCallbackFromUrl(CFG_JSON, `${REDIRECT}?error=access_denied&state=wrong`),
+    ).rejects.toThrow(/state did not match/);
+    expect(loadPendingStart()?.state).toBe("st-keep");
+
+    await expect(
+      completeLarkCallbackFromUrl(CFG_JSON, `${REDIRECT}?error=access_denied&state=st-keep`),
+    ).rejects.toThrow(/access_denied/);
+    expect(loadPendingStart()).toBeNull();
+  });
+
+  it("clears pending PKCE even when token exchange fails after state match", async () => {
+    savePendingStart({
+      authorizeUrl: "https://accounts.larksuite.com/open-apis/authen/v1/authorize",
+      state: "st-fail",
+      codeVerifier: "ver-fail",
+      redirectUri: REDIRECT,
+    });
+    const transport: LarkTransport = async () => jsonResp({ code: 20003, msg: "code invalid" }, 400);
+    await expect(
+      completeLarkCallbackFromUrl(CFG_JSON, `${REDIRECT}?code=bad&state=st-fail`, { transport }),
+    ).rejects.toThrow(/sign-in failed/);
+    expect(loadPendingStart()).toBeNull();
+  });
+
+  it("clears stored session on HTTP 200 terminal invalid_grant refresh response", async () => {
+    await saveLarkSession(storedSession());
+    const transport: LarkTransport = async () => jsonResp({ error: "invalid_grant", error_description: "expired" }, 200);
+    await expect(refreshLarkSession(CFG_JSON, { transport })).rejects.toThrow(/Could not refresh/);
+    expect(await loadLarkSession()).toBeNull();
+  });
+});

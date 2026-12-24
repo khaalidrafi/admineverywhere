@@ -359,3 +359,61 @@ describe("LarkLoginModal — accessibility and brand law", () => {
     expect(onsuccess).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("LarkLoginModal — security audit regressions", () => {
+  it("forwards tokenUrl and userInfoUrl proxy props without appSecret", async () => {
+    const seen: string[] = [];
+    const transport = vi.fn<LarkTransport>(async (url) => {
+      seen.push(String(url));
+      if (String(url).endsWith("/exchange/")) {
+        return jsonResp({ code: 0, access_token: "u-proxy", refresh_token: "ur-proxy", expires_in: 7200 });
+      }
+      return jsonResp({ code: 0, data: { open_id: "ou_proxy", name: "Proxy User" } });
+    });
+    const host = await open({
+      appSecret: "",
+      tokenUrl: "https://backend.test/api/auth/lark/exchange/",
+      userInfoUrl: "https://backend.test/api/auth/lark/profile/",
+      transport,
+    });
+    await paste(host, "code-proxy");
+    button(host, "Finish connecting Lark").click();
+    await settle();
+    expect(seen).toEqual([
+      "https://backend.test/api/auth/lark/exchange/",
+      "https://backend.test/api/auth/lark/profile/",
+    ]);
+    expect(onsuccess).toHaveBeenCalledTimes(1);
+    expect(onsuccess.mock.calls[0][0].openId).toBe("ou_proxy");
+  });
+
+  it("completes a redirect callback in location.search before overwriting pending PKCE state", async () => {
+    sessionStorage.setItem(
+      "lark.oauth.pending",
+      JSON.stringify({
+        authorizeUrl: "https://accounts.larksuite.com/open-apis/authen/v1/authorize",
+        state: "st-redirect-1",
+        codeVerifier: "ver-redirect-1",
+        redirectUri: REDIRECT,
+        startedAt: Date.now(),
+      }),
+    );
+    const prevHref = window.location.href;
+    window.history.replaceState({}, "", "/?code=code-redirect&state=st-redirect-1");
+    try {
+      const transport = vi.fn<LarkTransport>(async (url) => {
+        if (String(url).endsWith("/authen/v2/oauth/token")) {
+          return jsonResp({ code: 0, access_token: "u-redir", refresh_token: "ur-redir", expires_in: 7200 });
+        }
+        return jsonResp({ code: 0, data: { open_id: "ou_redir", name: "Redirect User" } });
+      });
+      await open({ transport });
+      expect(onsuccess).toHaveBeenCalledTimes(1);
+      expect(onsuccess.mock.calls[0][0].openId).toBe("ou_redir");
+      expect(window.location.search).toBe("");
+      expect(sessionStorage.getItem("lark.oauth.pending")).toBeNull();
+    } finally {
+      window.history.replaceState({}, "", prevHref);
+    }
+  });
+});

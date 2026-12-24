@@ -259,3 +259,42 @@ AI wrote ~95% of this code. Review in this order — cheap-to-review & high-risk
     pending PKCE TTL, callback-from-URL, proxy exchange without a secret, and
     the modal a11y/brand laws. Verify with:
     cd app && npx vitest run src/lib/__tests__/larkAuth.test.ts src/lib/__tests__/larkLoginModalMount.test.ts --maxWorkers=1
+
+* TODO P0 — Lark auth security audit and merge fixes (ai/direct-lark-auth--df_workbuddy)
+  - [ ] Fixed — modal proxy secret path (app/src/components/LarkLoginModal.svelte):
+    added missing `tokenUrl` and `userInfoUrl` props and forwarded them in both
+    `finish()` and `finishFromUrl()` so host apps can omit `appSecret` and proxy
+    token exchange server-side.
+  - [ ] Fixed — redirect PKCE ordering (app/src/components/LarkLoginModal.svelte):
+    `onMount()` now completes a `location.search` callback before calling
+    `start()`, so redirect callbacks no longer overwrite pending PKCE state in
+    `sessionStorage`. Added `history.replaceState` cleanup to strip `code`,
+    `state`, `error`, and `error_description` after handling a callback.
+  - [ ] Fixed — pending PKCE cleanup (app/src/lib/larkAuth.ts):
+    `completeLarkCallbackFromUrl()` clears pending state on error callbacks with
+    matching state and inside `finally` around `exchangeLarkCode()`, while
+    keeping pending state untouched on state mismatch to avoid login DoS.
+  - [ ] Fixed — OAuth validation and hardening (app/src/lib/larkAuth.ts):
+    constant-time `safeEqual()` for OAuth `state`, redirect URI scheme guard
+    (rejects whitespace, control chars, `javascript:`, `data:`, `vbscript:`,
+    `file:`), `https://` check on `tokenUrl`/`userInfoUrl` overrides (loopback
+    `http://` allowed), `open_id` required in `fetchLarkProfile()`, positive
+    numeric guard on `expires_in`/`refresh_token_expires_in`, HTTP 200 terminal
+    error cleanup in `refreshLarkSession()`, per-attempt clock read in
+    `sendWithRetry()`, and wrapped `new URL()` parse errors.
+  - [ ] Fixed — minor modal hardening (app/src/components/LarkLoginModal.svelte):
+    `rel="noopener noreferrer"` on the external approval link, removed
+    redundant `aria-label` alongside `aria-labelledby`, and called
+    `clearPendingStart()` after manual paste exchange.
+  - [ ] Tests and pins: added 7 regressions in `larkAuth.test.ts` (49 total) and
+    2 in `larkLoginModalMount.test.ts` (19 total); bumped `EXPECTED_VITEST` from
+    708 to 717 in `scripts/landing_gate.py`, `AGENTS.md`, and `docs/DEVGUIDE.md`.
+    Status: `vitest` is UNVERIFIED locally because global AGENTS.md forbids
+    local `npm install`; rely on GitHub Actions CI to verify all 717 tests.
+  - [ ] Technical debt to review later: direct client-side `appSecret` remains
+    supported for Lark's public-client flow (hosts should prefer `tokenUrl`
+    proxy). Pre-existing `scripts/release_readiness.py` reds left untouched in
+    this scoped commit: mismatched version carriers (0.1.7/0.1.4/0.1.3), stale
+    `334 pytest` lines at `AGENTS.md:205` and `docs/DEVGUIDE.md:168`, 3 symbol
+    line-drift citations in `docs/DEVGUIDE.md`, and PEP 604 `X | None` annotations
+    in `scripts/configure_android_brand.py`.

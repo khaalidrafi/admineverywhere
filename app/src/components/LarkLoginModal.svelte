@@ -27,6 +27,7 @@
     completeLarkCallbackFromUrl,
     createLarkOAuthStart,
     exchangeLarkCode,
+    clearPendingStart,
     parseLarkCallback,
     savePendingStart,
     toPublicLarkSession,
@@ -40,6 +41,8 @@
   let {
     appId,
     appSecret = "",
+    tokenUrl,
+    userInfoUrl,
     redirectUri,
     scope,
     transport,
@@ -55,6 +58,9 @@
      *  point `transport`/`tokenUrl` at a host backend proxy to keep the
      *  secret off the client. */
     appSecret?: string;
+    /** Optional host backend proxy URLs so appSecret never ships client-side. */
+    tokenUrl?: string;
+    userInfoUrl?: string;
     redirectUri: string;
     /** Optional OAuth scopes; defaults to sign-in only (no chat access). */
     scope?: string;
@@ -176,12 +182,13 @@
     try {
       const code = parseLarkCallback(callbackInput, pkce.state);
       const session = await exchangeLarkCode(
-        { appId, appSecret },
+        { appId, appSecret, tokenUrl, userInfoUrl },
         code,
         pkce.redirectUri,
         pkce.codeVerifier,
         { transport },
       );
+      clearPendingStart();
       callbackInput = "";
       succeed(session);
     } catch (err) {
@@ -193,18 +200,39 @@
 
   /** A web host that redirects back lands here with ?code=&state= already in
    *  the URL: complete the exchange without asking for a paste. */
-  async function finishFromUrl(href: string) {
+  function stripOAuthParamsFromLocation(): void {
+    if (typeof window === "undefined" || typeof history === "undefined") return;
+    try {
+      const cleaned = new URL(window.location.href);
+      cleaned.searchParams.delete("code");
+      cleaned.searchParams.delete("state");
+      cleaned.searchParams.delete("error");
+      cleaned.searchParams.delete("error_description");
+      history.replaceState(history.state, "", cleaned.pathname + cleaned.search + cleaned.hash);
+    } catch {
+      /* non-standard URL schemes (tests/desktop) can ignore */
+    }
+  }
+
+  async function finishFromUrl(href: string): Promise<boolean> {
     error = "";
     busy = true;
     try {
       const session = await completeLarkCallbackFromUrl(
-        { appId, appSecret },
+        { appId, appSecret, tokenUrl, userInfoUrl },
         href,
-        { transport, pending: pkce ?? undefined },
+        { transport },
       );
-      if (session) succeed(session);
+      if (session) {
+        stripOAuthParamsFromLocation();
+        succeed(session);
+        return true;
+      }
+      return false;
     } catch (err) {
+      stripOAuthParamsFromLocation();
       error = problem(err);
+      return false;
     } finally {
       busy = false;
     }
@@ -271,9 +299,15 @@
   onMount(() => {
     previousFocus = typeof document !== "undefined" ? (document.activeElement as HTMLElement | null) : null;
     void (async () => {
-      await start();
-      if (typeof location !== "undefined" && /[?&](code|error)=/.test(location.search || "")) {
-        await finishFromUrl(location.href);
+      const hasCallback = typeof location !== "undefined" && /[?&](code|error)=/.test(location.search || "");
+      let completed = false;
+      if (hasCallback) {
+        completed = await finishFromUrl(location.href);
+      }
+      if (!completed) {
+        const prevErr = error;
+        await start();
+        if (prevErr && !error) error = prevErr;
       }
       await tick();
       focusTab(method);
@@ -298,7 +332,6 @@
     class="card relative z-10 max-h-[88dvh] w-full max-w-md overflow-y-auto p-6"
     role="dialog"
     aria-modal="true"
-    aria-label={title}
     aria-labelledby="lark-login-title"
     tabindex="-1"
   >
@@ -368,7 +401,7 @@
             class="block text-center text-xs text-primary underline"
             href={pkce.authorizeUrl}
             target="_blank"
-            rel="noreferrer"
+            rel="noopener noreferrer"
           >
             Open the approval page in a new tab
           </a>

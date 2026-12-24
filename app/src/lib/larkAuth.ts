@@ -168,6 +168,59 @@ const defaultTransport: LarkTransport = async (url, init) => {
   return { ok: resp.ok, status: resp.status, body: await resp.text(), headers };
 };
 
+
+const DISALLOWED_REDIRECT_SCHEMES = new Set(["javascript:", "data:", "vbscript:", "file:"]);
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+const TERMINAL_OAUTH_ERRORS = new Set(["invalid_grant", "invalid_token", "unauthorized_client"]);
+
+/** Constant-time string comparison for OAuth CSRF state tokens. */
+function safeEqual(a: string, b: string): boolean {
+  const len = Math.max(a.length, b.length);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < len; i++) {
+    diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
+  }
+  return diff === 0;
+}
+
+function assertSafeRedirectUri(redirectUri: string): string {
+  const trimmed = redirectUri.trim();
+  if (!trimmed || /[\s\u0000-\u001f\u007f]/.test(trimmed)) {
+    throw new LarkAuthError("Invalid OAuth redirect URI.");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new LarkAuthError("Invalid OAuth redirect URI.");
+  }
+  if (DISALLOWED_REDIRECT_SCHEMES.has(parsed.protocol.toLowerCase())) {
+    throw new LarkAuthError(`Disallowed OAuth redirect URI scheme (${parsed.protocol}).`);
+  }
+  return trimmed;
+}
+
+function assertSafeEndpointUrl(rawUrl: string, label: string): string {
+  const trimmed = rawUrl.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new LarkAuthError(`Invalid ${label} URL.`);
+  }
+  const proto = parsed.protocol.toLowerCase();
+  const host = parsed.hostname.toLowerCase();
+  if (proto !== "https:" && !(proto === "http:" && LOOPBACK_HOSTS.has(host))) {
+    throw new LarkAuthError(`${label} URL must use https:// (got ${parsed.protocol}).`);
+  }
+  return trimmed;
+}
+
+function positiveSeconds(raw: unknown, fallback: number): number {
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
 function base64Url(bytes: Uint8Array): string {
   let bin = "";
   for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
@@ -241,7 +294,6 @@ async function sendWithRetry(
 ): Promise<{ resp: LarkHttpResponse; data: Record<string, any> }> {
   const maxRetries = opts.maxRetries ?? LARK_MAX_RETRIES;
   const sleep = opts.sleep ?? defaultSleep;
-  const now = opts.now ?? Date.now();
   let attempt = 0;
 
   for (;;) {
@@ -255,7 +307,7 @@ async function sendWithRetry(
     const rateLimited = resp.status === 429 || Number(data?.code) === LARK_RATE_LIMIT_CODE;
     if (!rateLimited) return { resp, data };
 
-    const retryAfterMs = parseRetryAfterMs(headerValue(resp, "retry-after"), now);
+    const retryAfterMs = parseRetryAfterMs(headerValue(resp, "retry-after"), opts.now ?? Date.now());
     if (attempt >= maxRetries) {
       throw new LarkAuthError(
         "Lark is rate-limiting sign-in requests — try again in a moment.",
@@ -289,13 +341,14 @@ export async function createLarkOAuthStart(
   redirectUri: string,
   scope = LARK_LOGIN_SCOPES,
 ): Promise<LarkPkceStart> {
+  const safeRedirect = assertSafeRedirectUri(redirectUri);
   const codeVerifier = randomBase64Url(32);
   const state = randomBase64Url(16);
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(codeVerifier));
   const codeChallenge = base64Url(new Uint8Array(digest));
   const params = new URLSearchParams({
     client_id: appId.trim(),
-    redirect_uri: redirectUri,
+    redirect_uri: safeRedirect,
     response_type: "code",
     scope,
     state,
@@ -306,7 +359,7 @@ export async function createLarkOAuthStart(
     authorizeUrl: `${LARK_AUTHORIZE_URL}?${params.toString()}`,
     state,
     codeVerifier,
-    redirectUri,
+    redirectUri: safeRedirect,
   };
 }
 
@@ -317,13 +370,18 @@ export function parseLarkCallback(input: string, expectedState: string): string 
   const trimmed = input.trim();
   if (!trimmed) throw new Error("Paste the authorization code or redirect URL from Lark.");
   if (trimmed.includes("://") || trimmed.includes("?")) {
-    const url = new URL(
-      trimmed.includes("://") ? trimmed : `https://callback.local/${trimmed.replace(/^\?/, "?")}`,
-    );
+    let url: URL;
+    try {
+      url = new URL(
+        trimmed.includes("://") ? trimmed : `https://callback.local/${trimmed.replace(/^\?/, "?")}`,
+      );
+    } catch {
+      throw new Error("Could not parse the pasted callback URL.");
+    }
     const err = url.searchParams.get("error");
     if (err) throw new Error(`Lark authorization refused: ${url.searchParams.get("error_description") || err}`);
     const state = url.searchParams.get("state");
-    if (expectedState && state !== expectedState) {
+    if (expectedState && (!state || !safeEqual(state, expectedState))) {
       throw new Error("OAuth state did not match — please start Connect Lark again.");
     }
     const code = url.searchParams.get("code");
@@ -421,7 +479,7 @@ async function fetchLarkProfile(
   cfg: LarkAppConfig,
   opts: ExchangeOptions = {},
 ): Promise<{ openId: string; name: string }> {
-  const url = cfg.userInfoUrl ?? LARK_USER_INFO_URL;
+  const url = assertSafeEndpointUrl(cfg.userInfoUrl ?? LARK_USER_INFO_URL, "Lark profile");
   const { resp, data } = await sendWithRetry(
     transport,
     url,
@@ -436,8 +494,12 @@ async function fetchLarkProfile(
     );
   }
   const info = data.data ?? {};
+  const openId = String(info.open_id ?? "").trim();
+  if (!openId) {
+    throw new LarkAuthError("Could not read the Lark profile (missing open_id).", resp.status, Number(data.code ?? 0));
+  }
   return {
-    openId: String(info.open_id ?? ""),
+    openId,
     name: String(info.name || info.en_name || "Team member"),
   };
 }
@@ -462,7 +524,7 @@ export async function exchangeLarkCode(
 ): Promise<LarkUserSession> {
   const transport = opts.transport ?? defaultTransport;
   const now = opts.now ?? Date.now();
-  const tokenUrl = cfg.tokenUrl ?? LARK_TOKEN_URL;
+  const tokenUrl = assertSafeEndpointUrl(cfg.tokenUrl ?? LARK_TOKEN_URL, "Lark token");
   const body: Record<string, string> = {
     grant_type: "authorization_code",
     client_id: cfg.appId,
@@ -490,10 +552,8 @@ export async function exchangeLarkCode(
     );
   }
   const accessToken = String(data.access_token);
-  const expiresIn = Number(data.expires_in ?? 7200);
-  const refreshExpiresIn = data.refresh_token_expires_in
-    ? Number(data.refresh_token_expires_in)
-    : 30 * 86_400;
+  const expiresIn = positiveSeconds(data.expires_in, 7200);
+  const refreshExpiresIn = positiveSeconds(data.refresh_token_expires_in, 30 * 86_400);
   const profile = await fetchLarkProfile(accessToken, transport, cfg, { ...opts, now });
   const session: LarkUserSession = {
     accessToken,
@@ -530,23 +590,26 @@ export async function completeLarkCallbackFromUrl(
     throw new LarkAuthError("No Lark sign-in is pending here — start Connect Lark again.");
   }
   const state = url.searchParams.get("state");
-  if (state !== pending.state) {
+  if (!state || !safeEqual(state, pending.state)) {
     throw new LarkAuthError("OAuth state did not match — please start Connect Lark again.");
   }
   if (error) {
+    clearPendingStart();
     throw new LarkAuthError(
       `Lark authorization refused: ${url.searchParams.get("error_description") || error}`,
     );
   }
-  const session = await exchangeLarkCode(
-    cfg,
-    code as string,
-    pending.redirectUri,
-    pending.codeVerifier,
-    opts,
-  );
-  clearPendingStart();
-  return session;
+  try {
+    return await exchangeLarkCode(
+      cfg,
+      code as string,
+      pending.redirectUri,
+      pending.codeVerifier,
+      opts,
+    );
+  } finally {
+    clearPendingStart();
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -620,7 +683,7 @@ export async function refreshLarkSession(
 
   const run = (async (): Promise<LarkUserSession> => {
     const transport = opts.transport ?? defaultTransport;
-    const tokenUrl = cfg.tokenUrl ?? LARK_TOKEN_URL;
+    const tokenUrl = assertSafeEndpointUrl(cfg.tokenUrl ?? LARK_TOKEN_URL, "Lark token");
     const body: Record<string, string> = {
       grant_type: "refresh_token",
       client_id: cfg.appId,
@@ -643,7 +706,8 @@ export async function refreshLarkSession(
       // A refused refresh (invalid_grant, revoked grant, expired token) means
       // the stored session can never work again — drop it rather than let the
       // app keep presenting a dead token.
-      if (opts.persist !== false && [400, 401, 403].includes(resp.status)) {
+      const errKey = String(data.error ?? "").toLowerCase();
+      if (opts.persist !== false && ([400, 401, 403].includes(resp.status) || TERMINAL_OAUTH_ERRORS.has(errKey))) {
         await clearLarkAuth();
       }
       throw new LarkAuthError(
@@ -653,9 +717,9 @@ export async function refreshLarkSession(
       );
     }
 
-    const expiresIn = Number(data.expires_in ?? 7200);
+    const expiresIn = positiveSeconds(data.expires_in, 7200);
     const refreshExpiresIn = data.refresh_token_expires_in
-      ? Number(data.refresh_token_expires_in)
+      ? positiveSeconds(data.refresh_token_expires_in, 30 * 86_400)
       : null;
     const next: LarkUserSession = {
       accessToken: String(data.access_token),
