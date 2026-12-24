@@ -1,0 +1,221 @@
+/** LarkLoginModal — the QR / Google / Email sign-in panel.
+ *
+ *  Pins: the three methods exist, the QR is a real code for the PKCE
+ *  authorize URL, the approval page opens through the injected opener (or
+ *  window.open by default), a pasted code is exchanged and the session lands
+ *  in the secure store, a wrong state is refused without calling Lark, and
+ *  Escape / Cancel close the dialog.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { flushSync, mount, unmount } from "svelte";
+import LarkLoginModal from "../../components/LarkLoginModal.svelte";
+import {
+  LARK_CHAT_SCOPES,
+  loadLarkSession,
+  type LarkHttpResponse,
+  type LarkTransport,
+} from "../larkAuth";
+
+const CFG = { appId: "cli_test", appSecret: "sec_test" };
+const REDIRECT = "http://localhost:5173/lark-callback";
+
+let mounted: Record<string, any> | null = null;
+let onsuccess: ReturnType<typeof vi.fn>;
+let onclose: ReturnType<typeof vi.fn>;
+
+function jsonResp(data: unknown, status = 200): LarkHttpResponse {
+  return { ok: status >= 200 && status < 300, status, body: JSON.stringify(data) };
+}
+
+const settle = async () => {
+  for (let i = 0; i < 6; i++) {
+    await new Promise((r) => setTimeout(r, 0));
+    flushSync();
+  }
+};
+
+async function open(props: Record<string, any> = {}) {
+  const host = document.createElement("div");
+  document.body.append(host);
+  flushSync(() => {
+    mounted = mount(LarkLoginModal, {
+      target: host,
+      props: { ...CFG, redirectUri: REDIRECT, onsuccess, onclose, ...props },
+    });
+  });
+  await settle();
+  return host;
+}
+
+function tab(host: HTMLElement, label: string): HTMLButtonElement {
+  return [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((b) =>
+    (b.textContent ?? "").includes(label),
+  )!;
+}
+
+function button(host: HTMLElement, label: string): HTMLButtonElement {
+  return [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) =>
+    (b.textContent ?? "").includes(label),
+  )!;
+}
+
+async function paste(host: HTMLElement, value: string) {
+  const input = host.querySelector<HTMLInputElement>('input[aria-label="Lark authorization code"]')!;
+  input.value = value;
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  flushSync();
+}
+
+beforeEach(() => {
+  localStorage.clear();
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  onsuccess = vi.fn();
+  onclose = vi.fn();
+  vi.stubGlobal("open", vi.fn());
+});
+
+afterEach(() => {
+  if (mounted) unmount(mounted);
+  mounted = null;
+  document.body.innerHTML = "";
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  localStorage.clear();
+});
+
+describe("LarkLoginModal", () => {
+  it("offers QR, Google and Email and draws a real QR for the PKCE authorize URL", async () => {
+    const host = await open();
+    expect(host.querySelector('[role="dialog"]')?.getAttribute("aria-label")).toBe("Connect Lark");
+    const tabs = [...host.querySelectorAll('[role="tab"]')].map((b) => b.textContent?.trim());
+    expect(tabs).toEqual(["Scan QR code", "Google", "Email"]);
+
+    const svg = host.querySelector('svg[aria-label="Lark sign-in QR code"]');
+    expect(svg).toBeTruthy();
+    const d = svg!.querySelector("path")?.getAttribute("d") ?? "";
+    expect(d.startsWith("M")).toBe(true);
+    expect((d.match(/M/g) ?? []).length).toBeGreaterThan(100);
+    expect(host.textContent).toContain("Scan this code");
+  });
+
+  it("switches the guidance and the primary action for Google and Email", async () => {
+    const host = await open();
+    tab(host, "Google").click();
+    flushSync();
+    expect(host.textContent).toContain("Continue with Google");
+    expect(host.querySelector('svg[aria-label="Lark sign-in QR code"]')).toBeNull();
+    expect(button(host, "Continue with Google")).toBeTruthy();
+
+    tab(host, "Email").click();
+    flushSync();
+    expect(host.textContent).toContain("work email");
+    expect(button(host, "Continue with email")).toBeTruthy();
+  });
+
+  it("opens the Lark approval page with PKCE in the system browser by default", async () => {
+    const host = await open();
+    button(host, "Open Lark approval page").click();
+    await settle();
+    const opened = (window.open as any).mock.calls[0][0] as string;
+    expect(opened.startsWith("https://accounts.larksuite.com/open-apis/authen/v1/authorize?")).toBe(true);
+    expect(opened).toContain("client_id=cli_test");
+    expect(opened).toContain("code_challenge_method=S256");
+    expect(opened).toContain("response_type=code");
+  });
+
+  it("requests sign-in scopes by default and chat scopes only when the host asks", async () => {
+    const host = await open();
+    button(host, "Open Lark approval page").click();
+    await settle();
+    const defaultUrl = new URL((window.open as any).mock.calls[0][0] as string);
+    expect(defaultUrl.searchParams.get("scope")).not.toMatch(/im:message/);
+
+    unmount(mounted!);
+    mounted = null;
+    document.body.innerHTML = "";
+    (window.open as any).mockClear();
+
+    const chatHost = await open({ scope: LARK_CHAT_SCOPES });
+    button(chatHost, "Open Lark approval page").click();
+    await settle();
+    const chatUrl = new URL((window.open as any).mock.calls[0][0] as string);
+    expect(chatUrl.searchParams.get("scope")).toContain("im:message.send_as_user");
+  });
+
+  it("uses an injected opener when the host app provides one", async () => {
+    const openUrl = vi.fn();
+    const host = await open({ openUrl });
+    button(host, "Open Lark approval page").click();
+    await settle();
+    expect(openUrl).toHaveBeenCalledTimes(1);
+    expect(String(openUrl.mock.calls[0][0])).toContain("accounts.larksuite.com");
+    expect(window.open).not.toHaveBeenCalled();
+  });
+
+  it("exchanges the pasted code and saves the session through the secure store", async () => {
+    const transport = vi.fn<LarkTransport>(async (url) =>
+      url.endsWith("/authen/v2/oauth/token")
+        ? jsonResp({ code: 0, access_token: "u-1", refresh_token: "ur-1", expires_in: 7200 })
+        : jsonResp({ code: 0, data: { open_id: "ou_1", name: "Nadia" } }),
+    );
+    const host = await open({ transport });
+    button(host, "Open Lark approval page").click();
+    await settle();
+    const opened = (window.open as any).mock.calls[0][0] as string;
+    const state = new URL(opened).searchParams.get("state")!;
+
+    await paste(host, `${REDIRECT}?code=code-1&state=${state}`);
+    button(host, "Finish connecting Lark").click();
+    await settle();
+
+    expect(onsuccess).toHaveBeenCalledTimes(1);
+    const session = onsuccess.mock.calls[0][0];
+    expect(session).toMatchObject({ accessToken: "u-1", refreshToken: "ur-1", openId: "ou_1", name: "Nadia" });
+    // token exchange carries the PKCE verifier, never the app secret in the URL
+    const [tokenUrl, tokenInit] = transport.mock.calls[0];
+    expect(String(tokenUrl)).toBe("https://open.larksuite.com/open-apis/authen/v2/oauth/token");
+    const body = JSON.parse(String(tokenInit?.body));
+    expect(body).toMatchObject({
+      grant_type: "authorization_code",
+      code: "code-1",
+      client_id: "cli_test",
+      client_secret: "sec_test",
+    });
+    expect(typeof body.code_verifier).toBe("string");
+    expect((await loadLarkSession())?.name).toBe("Nadia");
+  });
+
+  it("refuses a callback whose state does not match and calls nothing", async () => {
+    const transport = vi.fn<LarkTransport>();
+    const host = await open({ transport });
+    await paste(host, `${REDIRECT}?code=code-1&state=wrong-state`);
+    button(host, "Finish connecting Lark").click();
+    await settle();
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("state");
+    expect(transport).not.toHaveBeenCalled();
+    expect(onsuccess).not.toHaveBeenCalled();
+  });
+
+  it("shows the Lark error when the code is refused", async () => {
+    const transport = vi.fn<LarkTransport>(async () => jsonResp({ code: 20003, msg: "invalid code" }, 400));
+    const host = await open({ transport });
+    await paste(host, "bad-code");
+    button(host, "Finish connecting Lark").click();
+    await settle();
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain("Lark sign-in failed");
+    expect(onsuccess).not.toHaveBeenCalled();
+  });
+
+  it("cancel closes the dialog", async () => {
+    const host = await open();
+    button(host, "Cancel").click();
+    expect(onclose).toHaveBeenCalledTimes(1);
+  });
+
+  it("Escape closes the dialog", async () => {
+    await open();
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    flushSync();
+    expect(onclose).toHaveBeenCalledTimes(1);
+  });
+});

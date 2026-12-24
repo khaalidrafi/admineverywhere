@@ -181,3 +181,30 @@ AI wrote ~95% of this code. Review in this order — cheap-to-review & high-risk
   "(no pytest-django)" conftest; landing_gate graded it RED (never a
   false green) and the fix was one uninstall — the population pins did
   exactly what they were built for.
+
+* TODO P2 — Lark OAuth sign-in helper + login modal (generic; chat scopes optional)
+  - [ ] app/src/lib/larkAuth.ts — OAuth 2.0 + PKCE (S256) against
+    accounts.larksuite.com / open.larksuite.com; default scopes are sign-in
+    only (contact:user.base:readonly + offline_access), LARK_CHAT_SCOPES is
+    opt-in for hosts that also wire chat. Session is saved through secrets.ts
+    (OS keyring / Android Keystore), never logged. Review the state check in
+    parseLarkCallback (a redirect URL with no state is refused), the token
+    exchange error paths, and that appId/appSecret stay with the host app
+    (never hardcoded here).
+  - [ ] app/src/components/LarkLoginModal.svelte — QR / Google / Email tabs,
+    all starting the same flow; QR is an inline SVG built locally with
+    qrcode-generator (no remote image request); optional scope, transport and
+    openUrl props; Escape / backdrop / Cancel close it. Review the copy and
+    the failure messages (plain English, no secrets shown).
+  - [ ] app/src/lib/__tests__/larkAuth.test.ts and
+    larkLoginModalMount.test.ts — 26 tests: PKCE URL/verifier/challenge,
+    callback parsing and state refusal, code exchange + profile read +
+    secure-store write, default vs opt-in chat scopes, modal tabs, QR SVG,
+    opener injection, wrong-state refusal, Escape/Cancel.
+  - [ ] scripts/landing_gate.py — EXPECTED_VITEST 675 / EXPECTED_VITEST_FILES
+    58 re-measured on this branch (pins were stale at 577/49; baseline was
+    649/56 before these 26 tests). AGENTS.md and docs/DEVGUIDE.md counts
+    updated to 675 to match the pins.
+  - [ ] app/src/lib/pushDeepLink.ts — one comment reworded: the old comment
+    spelled "#/chat", which the navMount route-literal test flags (baseline
+    red). Drop if you prefer to fix that separately.

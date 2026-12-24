@@ -1,7 +1,7 @@
 /** Safe deep-link routing helper for push notification taps.
  *
  *  Validates incoming notification payloads so external data can only navigate
- *  to relative in-app hash routes (e.g. "/chat" -> "#/chat").
+ *  to relative in-app hash routes (e.g. "/chat" to the Team Chat page).
  */
 import { hashHref, navigate } from "./router";
 
