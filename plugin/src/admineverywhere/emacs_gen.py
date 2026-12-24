@@ -342,7 +342,7 @@ Kept deliberately simple for v1: one KEY: VALUE pair per comma."
     (message "AW: created %s" resource)))
 
 (defun aw--parse-kv (raw)
-  "Parse 'a: 1, b: two' into an alist ((a . \"1\") (b . \"two\"))."
+  "Parse 'a: 1, b: two' into an alist of (KEY . VALUE) pairs."
   (mapcar (lambda (p)
             (let ((kv (split-string p ":" t "[[:space:]]*")))
               (cons (intern (car kv)) (string-join (cdr kv) ":"))))
@@ -456,7 +456,7 @@ installed, else the OpenAI-compatible endpoint in `aw-ai-base-url'."
                         (buffer-substring (point) (point-max)) 'utf-8))))
             (cdr (assq 'content
                        (cdr (assq 'message
-                                  (cdr (assq 'choices (elt resp 0))))))))
+                                  (cdr (assq 'choices (elt resp 0)))))))))
       (kill-buffer buf))))
 
 (defvar aw-mode-map nil

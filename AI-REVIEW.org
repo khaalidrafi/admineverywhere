@@ -181,3 +181,120 @@ AI wrote ~95% of this code. Review in this order — cheap-to-review & high-risk
   "(no pytest-django)" conftest; landing_gate graded it RED (never a
   false green) and the fix was one uninstall — the population pins did
   exactly what they were built for.
+
+* TODO P2 — Lark OAuth sign-in helper + login modal (generic; chat scopes optional)
+  - [ ] app/src/lib/larkAuth.ts — OAuth 2.0 + PKCE (S256) against
+    accounts.larksuite.com / open.larksuite.com; default scopes are sign-in
+    only (contact:user.base:readonly + offline_access), LARK_CHAT_SCOPES is
+    opt-in for hosts that also wire chat. Session is saved through secrets.ts
+    (OS keyring / Android Keystore), never logged. Review the state check in
+    parseLarkCallback (a redirect URL with no state is refused), the token
+    exchange error paths, and that appId/appSecret stay with the host app
+    (never hardcoded here).
+  - [ ] app/src/components/LarkLoginModal.svelte — QR / Google / Email tabs,
+    all starting the same flow; QR is an inline SVG built locally with
+    qrcode-generator (no remote image request); optional scope, transport and
+    openUrl props; Escape / backdrop / Cancel close it. Review the copy and
+    the failure messages (plain English, no secrets shown).
+  - [ ] app/src/lib/__tests__/larkAuth.test.ts and
+    larkLoginModalMount.test.ts — 26 tests: PKCE URL/verifier/challenge,
+    callback parsing and state refusal, code exchange + profile read +
+    secure-store write, default vs opt-in chat scopes, modal tabs, QR SVG,
+    opener injection, wrong-state refusal, Escape/Cancel.
+  - [ ] scripts/landing_gate.py — EXPECTED_VITEST 675 / EXPECTED_VITEST_FILES
+    58 re-measured on this branch (pins were stale at 577/49; baseline was
+    649/56 before these 26 tests). AGENTS.md and docs/DEVGUIDE.md counts
+    updated to 675 to match the pins.
+  - [ ] app/src/lib/pushDeepLink.ts — one comment reworded: the old comment
+    spelled "#/chat", which the navMount route-literal test flags (baseline
+    red). Drop if you prefer to fix that separately.
+
+* TODO P1 — Lark auth reconciliation: reviewed PR #31 against the hardening draft
+  - [ ] Verdict on PR #31 (freshoramabd-prog): the flow is right — real Lark
+    endpoints, PKCE S256, opt-in chat scopes, keyring store, injectable
+    transport — but it shipped no token lifecycle and two repo-law violations.
+  - [ ] Fixed — token lifecycle (app/src/lib/larkAuth.ts): refreshLarkSession,
+    ensureFreshLarkSession and scheduleLarkRefresh. Lark user_access_token
+    lives ~2h and the refresh token is SINGLE-USE; the PR stored it and never
+    spent it, so every session died at the 2h mark. Refresh is single-flight
+    per refresh token (a second concurrent POST would burn the single-use
+    token), rotates the stored token, keeps the old one when Lark omits a
+    replacement, and clears the store on 400/401/403 rather than leaving a
+    dead token behind. Timer armed 120s before expiry with a 1s floor so a
+    short TTL cannot spin.
+  - [ ] Fixed — rate limiting: HTTP 429 or Lark code 99991400 backs off
+    (Retry-After seconds or HTTP-date when present, else exponential 500ms
+    doubling) with a 3-retry cap; LarkAuthError carries retryAfterMs.
+  - [ ] Fixed — PKCE round-trip: the PR required a manual paste every time.
+    state + verifier now persist in sessionStorage across the redirect (10 min
+    TTL, deleted when spent, malformed entries dropped) and
+    completeLarkCallbackFromUrl finishes a callback already in the location.
+    The paste path stays for Tauri/emulator hosts.
+  - [ ] Fixed — brand law: the modal hard-coded fill="#ffffff"/"#000000",
+    bg-white and bg-black/55, which app.css forbids ("components never
+    hardcode colors"). The QR draws in currentColor on bg-surface; the
+    backdrop is bg-text/50.
+  - [ ] Fixed — dialog accessibility: roving tabindex + Arrow/Home/End on the
+    tablist, aria-controls/aria-labelledby wired to real tabpanels, a focus
+    trap, and focus restored to the opener on unmount (the PR had tabs and
+    Escape only).
+  - [ ] Fixed — secret handling: appSecret is optional; with a host backend
+    proxy (tokenUrl/userInfoUrl) the token request carries no client_secret,
+    so the secret need not ship in a desktop bundle. Remaining review point:
+    the direct path keeps Lark's own client_secret + PKCE requirement, which
+    is a public-client weakness Lark imposes — hosts should proxy tokenUrl.
+  - [ ] Fixed — gate: PR #31 left EXPECTED_PYTEST at 504 against 532 actual
+    and the emacs generator still emitted elisp that fails to parse (one
+    unescaped quote + one missing close paren). Both repaired; pins are
+    EXPECTED_PYTEST 532, EXPECTED_VITEST 708, EXPECTED_VITEST_FILES 58 and
+    AGENTS.md + docs/DEVGUIDE.md say 532 pytest / 708 vitest.
+  - [ ] Dropped from the draft branch: the QR-ticket polling, email/password
+    and /api/auth/token/refresh/ endpoints it invented. None exist in
+    plugin/ or the app config (the only auth endpoint is /api/auth/token/),
+    so they would have shipped as guaranteed 404s. Lark's own approval page
+    already covers QR / Google / email for a Lark account.
+  - [ ] app/src/lib/__tests__/larkAuth.test.ts (42) and
+    larkLoginModalMount.test.ts (17): the PR's 26 kept verbatim plus 33 for
+    refresh/rotation/single-flight, 120s scheduling, 429 + 99991400 backoff,
+    pending PKCE TTL, callback-from-URL, proxy exchange without a secret, and
+    the modal a11y/brand laws. Verify with:
+    cd app && npx vitest run src/lib/__tests__/larkAuth.test.ts src/lib/__tests__/larkLoginModalMount.test.ts --maxWorkers=1
+
+* TODO P0 — Lark auth security audit and merge fixes (ai/direct-lark-auth--df_workbuddy)
+  - [ ] Fixed — modal proxy secret path (app/src/components/LarkLoginModal.svelte):
+    added missing `tokenUrl` and `userInfoUrl` props and forwarded them in both
+    `finish()` and `finishFromUrl()` so host apps can omit `appSecret` and proxy
+    token exchange server-side.
+  - [ ] Fixed — redirect PKCE ordering (app/src/components/LarkLoginModal.svelte):
+    `onMount()` now completes a `location.search` callback before calling
+    `start()`, so redirect callbacks no longer overwrite pending PKCE state in
+    `sessionStorage`. Added `history.replaceState` cleanup to strip `code`,
+    `state`, `error`, and `error_description` after handling a callback.
+  - [ ] Fixed — pending PKCE cleanup (app/src/lib/larkAuth.ts):
+    `completeLarkCallbackFromUrl()` clears pending state on error callbacks with
+    matching state and inside `finally` around `exchangeLarkCode()`, while
+    keeping pending state untouched on state mismatch to avoid login DoS.
+  - [ ] Fixed — OAuth validation and hardening (app/src/lib/larkAuth.ts):
+    constant-time `safeEqual()` for OAuth `state`, redirect URI scheme guard
+    (rejects whitespace, control chars, `javascript:`, `data:`, `vbscript:`,
+    `file:`), `https://` check on `tokenUrl`/`userInfoUrl` overrides (loopback
+    `http://` allowed), `open_id` required in `fetchLarkProfile()`, positive
+    numeric guard on `expires_in`/`refresh_token_expires_in`, HTTP 200 terminal
+    error cleanup in `refreshLarkSession()`, per-attempt clock read in
+    `sendWithRetry()`, and wrapped `new URL()` parse errors.
+  - [ ] Fixed — minor modal hardening (app/src/components/LarkLoginModal.svelte):
+    `rel="noopener noreferrer"` on the external approval link, removed
+    redundant `aria-label` alongside `aria-labelledby`, and called
+    `clearPendingStart()` after manual paste exchange.
+  - [ ] Tests and pins: added 7 regressions in `larkAuth.test.ts` (49 total) and
+    2 in `larkLoginModalMount.test.ts` (19 total); bumped `EXPECTED_VITEST` from
+    708 to 717 in `scripts/landing_gate.py`, `AGENTS.md`, and `docs/DEVGUIDE.md`.
+    Status: `vitest` is UNVERIFIED locally because global AGENTS.md forbids
+    local `npm install`; rely on GitHub Actions CI to verify all 717 tests.
+  - [ ] Technical debt to review later: direct client-side `appSecret` remains
+    supported for Lark's public-client flow (hosts should prefer `tokenUrl`
+    proxy). Pre-existing `scripts/release_readiness.py` reds left untouched in
+    this scoped commit: mismatched version carriers (0.1.7/0.1.4/0.1.3), stale
+    `334 pytest` lines at `AGENTS.md:205` and `docs/DEVGUIDE.md:168`, 3 symbol
+    line-drift citations in `docs/DEVGUIDE.md`, and PEP 604 `X | None` annotations
+    in `scripts/configure_android_brand.py`.
