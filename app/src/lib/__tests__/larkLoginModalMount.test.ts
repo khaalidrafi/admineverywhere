@@ -219,3 +219,143 @@ describe("LarkLoginModal", () => {
     expect(onclose).toHaveBeenCalledTimes(1);
   });
 });
+
+
+describe("LarkLoginModal — accessibility and brand law", () => {
+  it("labels the dialog with its title and wires tablist/tabpanel semantics", async () => {
+    const host = await open();
+    const dialog = host.querySelector('[role="dialog"]')!;
+    expect(dialog.getAttribute("aria-modal")).toBe("true");
+    expect(dialog.getAttribute("aria-labelledby")).toBe("lark-login-title");
+    expect(host.querySelector("#lark-login-title")?.textContent).toBe("Connect Lark");
+
+    const tabs = [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+    expect(tabs.map((t) => t.getAttribute("aria-controls"))).toEqual([
+      "lark-panel-qr",
+      "lark-panel-google",
+      "lark-panel-email",
+    ]);
+    expect(tabs[0].getAttribute("aria-selected")).toBe("true");
+    expect(tabs[0].getAttribute("tabindex")).toBe("0");
+    expect(tabs[1].getAttribute("tabindex")).toBe("-1");
+
+    const panel = host.querySelector("#lark-panel-qr")!;
+    expect(panel.getAttribute("role")).toBe("tabpanel");
+    expect(panel.getAttribute("aria-labelledby")).toBe("lark-tab-qr");
+  });
+
+  it("moves between tabs with Arrow/Home/End and keeps one tab stop", async () => {
+    const host = await open();
+    const qrTab = host.querySelector<HTMLButtonElement>("#lark-tab-qr")!;
+    qrTab.focus();
+    qrTab.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    flushSync();
+    const google = host.querySelector<HTMLButtonElement>("#lark-tab-google")!;
+    expect(google.getAttribute("aria-selected")).toBe("true");
+    expect(google.getAttribute("tabindex")).toBe("0");
+    expect(qrTab.getAttribute("tabindex")).toBe("-1");
+    expect(document.activeElement).toBe(google);
+
+    google.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
+    flushSync();
+    const email = host.querySelector<HTMLButtonElement>("#lark-tab-email")!;
+    expect(email.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(email);
+
+    email.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    flushSync();
+    expect(host.querySelector("#lark-tab-qr")?.getAttribute("aria-selected")).toBe("true");
+
+    email.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true }));
+    flushSync();
+    expect(host.querySelector("#lark-tab-qr")?.getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("traps Tab inside the dialog and restores focus to the opener on unmount", async () => {
+    const opener = document.createElement("button");
+    document.body.append(opener);
+    opener.focus();
+    const host = await open();
+
+    const focusable = [
+      ...host.querySelectorAll<HTMLButtonElement>('[role="dialog"] button:not([disabled])'),
+    ];
+    const last = focusable[focusable.length - 1];
+    last.focus();
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true }));
+    expect(document.activeElement).toBe(focusable[0]);
+
+    unmount(mounted!);
+    mounted = null;
+    expect(document.activeElement).toBe(opener);
+  });
+
+  it("emits exactly the four public fields and closes on success", async () => {
+    const transport = vi.fn<LarkTransport>(async (url) =>
+      url.endsWith("/authen/v2/oauth/token")
+        ? jsonResp({ code: 0, access_token: "u-1", refresh_token: "ur-1", expires_in: 7200 })
+        : jsonResp({ code: 0, data: { open_id: "ou_1", name: "Nadia" } }),
+    );
+    const host = await open({ transport });
+    await paste(host, "code-1");
+    button(host, "Finish connecting Lark").click();
+    await settle();
+
+    expect(onsuccess).toHaveBeenCalledTimes(1);
+    expect(onsuccess.mock.calls[0][0]).toEqual({
+      accessToken: "u-1",
+      refreshToken: "ur-1",
+      openId: "ou_1",
+      name: "Nadia",
+    });
+    expect(Object.keys(onsuccess.mock.calls[0][0]).sort()).toEqual([
+      "accessToken",
+      "name",
+      "openId",
+      "refreshToken",
+    ]);
+    expect(onclose).toHaveBeenCalledTimes(1);
+  });
+
+  it("draws the QR in brand ink on the brand surface — no palette literals", async () => {
+    const host = await open();
+    const svg = host.querySelector('svg[aria-label="Lark sign-in QR code"]')!;
+    expect(svg.querySelector("path")?.getAttribute("fill")).toBe("currentColor");
+    expect(svg.getAttribute("class")).toContain("bg-surface");
+    expect(svg.getAttribute("class")).toContain("text-text");
+    expect(svg.outerHTML).not.toMatch(/#[0-9a-fA-F]{3,6}\b/);
+    expect(host.innerHTML).not.toContain("bg-black");
+  });
+
+  it("offers a plain link to the approval page for blocked popups", async () => {
+    const host = await open();
+    const link = host.querySelector<HTMLAnchorElement>('a[href*="accounts.larksuite.com"]')!;
+    expect(link).toBeTruthy();
+    expect(link.getAttribute("target")).toBe("_blank");
+    expect(link.getAttribute("rel")).toContain("noreferrer");
+    expect(new URL(link.href).searchParams.get("code_challenge_method")).toBe("S256");
+  });
+
+  it("shows a text-only busy state while the exchange is in flight", async () => {
+    let release!: (value: LarkHttpResponse) => void;
+    const transport = vi.fn<LarkTransport>((url) =>
+      url.endsWith("/authen/v2/oauth/token")
+        ? new Promise<LarkHttpResponse>((resolve) => {
+            release = resolve;
+          })
+        : Promise.resolve(jsonResp({ code: 0, data: { open_id: "ou_1", name: "Nadia" } })),
+    );
+    const host = await open({ transport });
+    await paste(host, "code-1");
+    button(host, "Finish connecting Lark").click();
+    await settle();
+
+    const busyButton = button(host, "Connecting…");
+    expect(busyButton.disabled).toBe(true);
+    expect(host.querySelector(".animate-spin")).toBeNull();
+
+    release(jsonResp({ code: 0, access_token: "u-1", refresh_token: "ur-1", expires_in: 7200 }));
+    await settle();
+    expect(onsuccess).toHaveBeenCalledTimes(1);
+  });
+});

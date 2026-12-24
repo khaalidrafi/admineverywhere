@@ -71,6 +71,37 @@ Layout:
 - Every claim in agent work carries evidence (sha / command output /
   file:line) — "Done" without evidence is PENDING (CHARTER law).
 
+## Auth (Lark sign-in)
+
+`app/src/lib/larkAuth.ts` is the sign-in engine and
+`app/src/components/LarkLoginModal.svelte` is its dialog. Both are
+brand-agnostic: no product name, no palette literal, no baked-in app id.
+
+- **Flow**: Lark OAuth 2.0 + PKCE (S256) against accounts.larksuite.com and
+  open.larksuite.com. The modal's QR / Google / Email tabs all start that one
+  flow — the tab changes the guidance beside Lark's own approval page, which
+  is where the member picks QR, Google or work email.
+- **QR**: an inline SVG of the approval URL, drawn in `currentColor` on
+  `bg-surface` (no remote image request). A plain link sits beside it for
+  hosts whose popup is blocked.
+- **Scopes**: sign-in only by default (`contact:user.base:readonly` +
+  `offline_access`); pass `scope={LARK_CHAT_SCOPES}` (or your own) to add chat.
+- **Session**: stored through `secrets.ts` (OS keyring / Android Keystore),
+  never logged. `onsuccess` emits exactly
+  `{ accessToken, refreshToken, openId, name }`.
+- **Token lifecycle**: `scheduleLarkRefresh` arms 120s before expiry and
+  re-arms after each rotation; `ensureFreshLarkSession` is the read-side
+  guard; `refreshLarkSession` is single-flight and rotates the single-use
+  refresh token. A refused refresh (400/401/403) clears the store.
+- **Rate limits**: 429 or Lark code 99991400 backs off (Retry-After or
+  exponential) and retries at most 3 times.
+- **Redirect vs paste**: a web host gets the callback completed from the URL
+  (`completeLarkCallbackFromUrl`, state + verifier held in sessionStorage for
+  10 minutes); a Tauri/emulator host pastes the code or URL into the modal.
+- **Host secret**: pass `appSecret` for a direct exchange, or omit it and
+  point `tokenUrl`/`userInfoUrl` at a host backend so the secret stays server
+  side.
+
 ## Developing
 
 ```bash

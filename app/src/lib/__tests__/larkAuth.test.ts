@@ -16,6 +16,22 @@ import {
   parseLarkCallback,
   type LarkHttpResponse,
   type LarkTransport,
+  type LarkUserSession,
+  LARK_MAX_RETRIES,
+  LARK_PENDING_KEY,
+  LARK_PENDING_TTL_MS,
+  LARK_REFRESH_LEAD_MS,
+  clearPendingStart,
+  completeLarkCallbackFromUrl,
+  ensureFreshLarkSession,
+  loadPendingStart,
+  parseRetryAfterMs,
+  refreshLarkSession,
+  retryDelayMs,
+  saveLarkSession,
+  savePendingStart,
+  scheduleLarkRefresh,
+  toPublicLarkSession,
 } from "../larkAuth";
 
 const CFG = { appId: "cli_test", appSecret: "sec_test" };
@@ -27,12 +43,14 @@ function jsonResp(data: unknown, status = 200): LarkHttpResponse {
 
 beforeEach(() => {
   localStorage.clear();
+  sessionStorage.clear();
   vi.spyOn(console, "warn").mockImplementation(() => {});
 });
 
 afterEach(() => {
   vi.restoreAllMocks();
   localStorage.clear();
+  sessionStorage.clear();
 });
 
 describe("createLarkOAuthStart", () => {
@@ -207,5 +225,446 @@ describe("session storage", () => {
     expect(await loadLarkSession()).not.toBeNull();
     await clearLarkAuth();
     expect(await loadLarkSession()).toBeNull();
+  });
+});
+
+
+/* ------------------------------------------------------------------ */
+/* Token lifecycle: refresh, rotation, pre-expiry scheduling           */
+/* ------------------------------------------------------------------ */
+
+const CFG_JSON = { appId: "cli_test", appSecret: "sec_test" };
+
+function storedSession(overrides: Partial<LarkUserSession> = {}): LarkUserSession {
+  return {
+    accessToken: "u-1",
+    refreshToken: "ur-1",
+    expiresAt: 1_000_000 + 7200 * 1000,
+    refreshExpiresAt: 1_000_000 + 30 * 86_400 * 1000,
+    openId: "ou_1",
+    name: "Nadia",
+    ...overrides,
+  };
+}
+
+function refreshTransport(
+  payload: unknown,
+  status = 200,
+  seen?: Array<Record<string, any>>,
+): LarkTransport {
+  return vi.fn<LarkTransport>(async (url, init) => {
+    if (url === LARK_TOKEN_URL) {
+      seen?.push(JSON.parse(String(init?.body)));
+      return jsonResp(payload, status);
+    }
+    return jsonResp({ code: 0, data: { open_id: "ou_1", name: "Nadia" } });
+  });
+}
+
+describe("refreshLarkSession", () => {
+  it("exchanges the single-use refresh token and stores the rotated session", async () => {
+    await saveLarkSession(storedSession());
+    const seen: Array<Record<string, any>> = [];
+    const transport = refreshTransport(
+      {
+        code: 0,
+        access_token: "u-2",
+        refresh_token: "ur-2",
+        expires_in: 7200,
+        refresh_token_expires_in: 2_592_000,
+      },
+      200,
+      seen,
+    );
+
+    const next = await refreshLarkSession(CFG_JSON, { transport, now: 2_000_000 });
+
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toEqual({
+      grant_type: "refresh_token",
+      client_id: "cli_test",
+      client_secret: "sec_test",
+      refresh_token: "ur-1",
+    });
+    expect(next).toEqual({
+      accessToken: "u-2",
+      refreshToken: "ur-2",
+      expiresAt: 2_000_000 + 7200 * 1000,
+      refreshExpiresAt: 2_000_000 + 2_592_000 * 1000,
+      openId: "ou_1",
+      name: "Nadia",
+    });
+    expect(await loadLarkSession()).toEqual(next);
+  });
+
+  it("keeps the old refresh token when Lark does not rotate it", async () => {
+    await saveLarkSession(storedSession());
+    const transport = refreshTransport({ code: 0, access_token: "u-2", expires_in: 3600 });
+    const next = await refreshLarkSession(CFG_JSON, { transport, now: 2_000_000 });
+    expect(next.refreshToken).toBe("ur-1");
+    expect(next.refreshExpiresAt).toBe(storedSession().refreshExpiresAt);
+    expect(next.expiresAt).toBe(2_000_000 + 3600 * 1000);
+  });
+
+  it("clears the stored session when Lark refuses the refresh grant", async () => {
+    await saveLarkSession(storedSession());
+    const transport = refreshTransport(
+      { code: 20003, error: "invalid_grant", msg: "invalid refresh token" },
+      400,
+    );
+    await expect(refreshLarkSession(CFG_JSON, { transport, now: 2_000_000 })).rejects.toBeInstanceOf(
+      LarkAuthError,
+    );
+    expect(await loadLarkSession()).toBeNull();
+  });
+
+  it("refuses to refresh past the refresh-token expiry and clears it", async () => {
+    await saveLarkSession(storedSession({ refreshExpiresAt: 1_500_000 }));
+    const transport = vi.fn<LarkTransport>();
+    await expect(refreshLarkSession(CFG_JSON, { transport, now: 2_000_000 })).rejects.toThrow(
+      /expired/,
+    );
+    expect(transport).not.toHaveBeenCalled();
+    expect(await loadLarkSession()).toBeNull();
+  });
+
+  it("throws when there is no session or no refresh token to spend", async () => {
+    await expect(refreshLarkSession(CFG_JSON, { now: 1_000 })).rejects.toThrow(/No Lark session/);
+    await saveLarkSession(storedSession({ refreshToken: null }));
+    await expect(refreshLarkSession(CFG_JSON, { now: 1_000 })).rejects.toThrow(/refresh token/);
+  });
+});
+
+describe("ensureFreshLarkSession", () => {
+  it("returns the stored session untouched when more than 120s remain", async () => {
+    const session = storedSession({ expiresAt: 1_000_000 + LARK_REFRESH_LEAD_MS + 1 });
+    await saveLarkSession(session);
+    const transport = vi.fn<LarkTransport>();
+    const fresh = await ensureFreshLarkSession(CFG_JSON, { transport, now: 1_000_000 });
+    expect(fresh).toEqual(session);
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  it("refreshes inside the 120s pre-expiry window", async () => {
+    await saveLarkSession(storedSession({ expiresAt: 1_000_000 + 60_000 }));
+    const transport = refreshTransport({
+      code: 0,
+      access_token: "u-2",
+      refresh_token: "ur-2",
+      expires_in: 7200,
+    });
+    const fresh = await ensureFreshLarkSession(CFG_JSON, { transport, now: 1_000_000 });
+    expect(fresh?.accessToken).toBe("u-2");
+    expect(vi.mocked(transport)).toHaveBeenCalledTimes(1);
+  });
+
+  it("shares one refresh between concurrent callers (single-flight)", async () => {
+    await saveLarkSession(storedSession({ expiresAt: 1_000_000 + 10_000 }));
+    let resolveTransport: ((value: LarkHttpResponse) => void) | null = null;
+    const transport = vi.fn<LarkTransport>(
+      () =>
+        new Promise<LarkHttpResponse>((resolve) => {
+          resolveTransport = resolve;
+        }),
+    );
+    const first = ensureFreshLarkSession(CFG_JSON, { transport, now: 1_000_000 });
+    const second = ensureFreshLarkSession(CFG_JSON, { transport, now: 1_000_000 });
+    await vi.waitFor(() => expect(resolveTransport).not.toBeNull());
+    resolveTransport!(jsonResp({ code: 0, access_token: "u-2", refresh_token: "ur-2", expires_in: 7200 }));
+    const [a, b] = await Promise.all([first, second]);
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(a?.accessToken).toBe("u-2");
+    expect(b?.accessToken).toBe("u-2");
+  });
+
+  it("returns null and clears a session that has no refresh token left", async () => {
+    await saveLarkSession(storedSession({ refreshToken: null, expiresAt: 1_000_000 + 10_000 }));
+    const transport = vi.fn<LarkTransport>();
+    const fresh = await ensureFreshLarkSession(CFG_JSON, { transport, now: 1_000_000 });
+    expect(fresh).toBeNull();
+    expect(transport).not.toHaveBeenCalled();
+    expect(await loadLarkSession()).toBeNull();
+  });
+
+  it("returns null for an empty store", async () => {
+    expect(await ensureFreshLarkSession(CFG_JSON, { now: 1_000 })).toBeNull();
+  });
+});
+
+describe("scheduleLarkRefresh", () => {
+  it("arms 120s before expiry, rotates, and re-arms on the new session", async () => {
+    const timers: Array<{ fn: () => void; ms: number }> = [];
+    const cleared = vi.fn();
+    const onSession = vi.fn();
+    const transport = refreshTransport({
+      code: 0,
+      access_token: "u-2",
+      refresh_token: "ur-2",
+      expires_in: 7200,
+    });
+    const session = storedSession({ expiresAt: 1_000_000 + 7200 * 1000 });
+
+    const handle = scheduleLarkRefresh(session, CFG_JSON, {
+      transport,
+      now: 1_000_000,
+      onSession,
+      setTimer: (fn, ms) => {
+        timers.push({ fn, ms });
+        return timers.length;
+      },
+      clearTimer: cleared,
+    });
+
+    expect(timers).toHaveLength(1);
+    expect(timers[0].ms).toBe(7200 * 1000 - LARK_REFRESH_LEAD_MS);
+
+    timers[0].fn();
+    await vi.waitFor(() => expect(onSession).toHaveBeenCalledTimes(1));
+    expect(onSession.mock.calls[0][0].accessToken).toBe("u-2");
+    expect(timers).toHaveLength(2);
+    expect(timers[1].ms).toBe(7200 * 1000 - LARK_REFRESH_LEAD_MS);
+
+    handle.stop();
+    expect(cleared).toHaveBeenCalledWith(2);
+    timers[1].fn();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(vi.mocked(transport)).toHaveBeenCalledTimes(1);
+  });
+
+  it("floors the delay at 1s so a short TTL cannot spin", () => {
+    const timers: Array<{ fn: () => void; ms: number }> = [];
+    const session = storedSession({ expiresAt: 1_000_000 + 30_000 });
+    const handle = scheduleLarkRefresh(session, CFG_JSON, {
+      now: 1_000_000,
+      setTimer: (fn, ms) => {
+        timers.push({ fn, ms });
+        return 1;
+      },
+      clearTimer: () => {},
+    });
+    expect(timers[0].ms).toBe(1_000);
+    handle.stop();
+  });
+});
+
+describe("rate-limit backoff", () => {
+  it("honours Retry-After seconds and retries the exchange", async () => {
+    const sleeps: number[] = [];
+    let tokenCalls = 0;
+    const transport: LarkTransport = async (url) => {
+      if (url !== LARK_TOKEN_URL) {
+        return jsonResp({ code: 0, data: { open_id: "ou_1", name: "Nadia" } });
+      }
+      tokenCalls += 1;
+      if (tokenCalls === 1) {
+        return {
+          ok: false,
+          status: 429,
+          body: JSON.stringify({ code: 99991400, msg: "too many requests" }),
+          headers: { "Retry-After": "1" },
+        };
+      }
+      return jsonResp({ code: 0, access_token: "u-9", refresh_token: "ur-9", expires_in: 7200 });
+    };
+    const session = await exchangeLarkCode(CFG_JSON, "code-1", REDIRECT, "verifier-1", {
+      transport,
+      now: 1000,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+    expect(tokenCalls).toBe(2);
+    expect(sleeps).toEqual([1000]);
+    expect(session.accessToken).toBe("u-9");
+  });
+
+  it("treats Lark code 99991400 as a rate limit and backs off exponentially", async () => {
+    const sleeps: number[] = [];
+    const transport = vi.fn<LarkTransport>(async () =>
+      jsonResp({ code: 99991400, msg: "too many requests" }),
+    );
+    await expect(
+      exchangeLarkCode(CFG_JSON, "code-1", REDIRECT, "verifier-1", {
+        transport,
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+      }),
+    ).rejects.toMatchObject({ code: 99991400 });
+    expect(transport).toHaveBeenCalledTimes(LARK_MAX_RETRIES + 1);
+    expect(sleeps).toEqual([500, 1000, 2000]);
+  });
+
+  it("surfaces the Retry-After hint on the error when the retries run out", async () => {
+    const transport = vi.fn<LarkTransport>(async () => ({
+      ok: false,
+      status: 429,
+      body: JSON.stringify({ code: 99991400 }),
+      headers: { "Retry-After": "2" },
+    }));
+    await expect(
+      exchangeLarkCode(CFG_JSON, "code-1", REDIRECT, "verifier-1", {
+        transport,
+        sleep: async () => {},
+      }),
+    ).rejects.toMatchObject({ status: 429, retryAfterMs: 2000 });
+    expect(transport).toHaveBeenCalledTimes(LARK_MAX_RETRIES + 1);
+  });
+
+  it("parses Retry-After seconds and HTTP-dates", () => {
+    expect(parseRetryAfterMs("3")).toBe(3000);
+    expect(parseRetryAfterMs("Thu, 01 Jan 1970 00:00:10 GMT", 4000)).toBe(6000);
+    expect(parseRetryAfterMs("nonsense")).toBeNull();
+    expect(retryDelayMs(0, { baseMs: 500 })).toBe(500);
+    expect(retryDelayMs(3, { baseMs: 500 })).toBe(4000);
+    expect(retryDelayMs(0, { retryAfterMs: 5000 })).toBe(5000);
+    expect(retryDelayMs(0, { retryAfterMs: 999_999 })).toBe(120_000);
+  });
+});
+
+describe("pending PKCE round-trip", () => {
+  it("keeps state + verifier across the redirect and expires them after 10 minutes", async () => {
+    const start = await createLarkOAuthStart("cli_test", REDIRECT);
+    savePendingStart(start, { now: 1000 });
+    const loaded = loadPendingStart({ now: 2000 });
+    expect(loaded).toMatchObject({
+      state: start.state,
+      codeVerifier: start.codeVerifier,
+      redirectUri: REDIRECT,
+    });
+    expect(loaded?.startedAt).toBe(1000);
+    expect(loadPendingStart({ now: 1000 + LARK_PENDING_TTL_MS + 1 })).toBeNull();
+    expect(sessionStorage.getItem(LARK_PENDING_KEY)).toBeNull();
+  });
+
+  it("drops a malformed pending entry instead of trusting it", () => {
+    sessionStorage.setItem(LARK_PENDING_KEY, "not json");
+    expect(loadPendingStart()).toBeNull();
+    expect(sessionStorage.getItem(LARK_PENDING_KEY)).toBeNull();
+    sessionStorage.setItem(LARK_PENDING_KEY, JSON.stringify({ state: "s" }));
+    expect(loadPendingStart()).toBeNull();
+  });
+
+  it("clears the pending start once it has been spent", () => {
+    savePendingStart({
+      authorizeUrl: "https://a.test",
+      state: "s",
+      codeVerifier: "v",
+      redirectUri: REDIRECT,
+    });
+    expect(loadPendingStart()).not.toBeNull();
+    clearPendingStart();
+    expect(loadPendingStart()).toBeNull();
+  });
+});
+
+describe("completeLarkCallbackFromUrl", () => {
+  it("returns null when the URL carries no OAuth callback", async () => {
+    expect(await completeLarkCallbackFromUrl(CFG_JSON, `${REDIRECT}?tab=settings`)).toBeNull();
+  });
+
+  it("exchanges the callback using the pending verifier and clears it", async () => {
+    const start = await createLarkOAuthStart("cli_test", REDIRECT);
+    savePendingStart(start);
+    const seen: Array<Record<string, any>> = [];
+    const transport = refreshTransport(
+      { code: 0, access_token: "u-3", refresh_token: "ur-3", expires_in: 7200 },
+      200,
+      seen,
+    );
+    const session = await completeLarkCallbackFromUrl(
+      CFG_JSON,
+      `${REDIRECT}?code=code-7&state=${start.state}`,
+      { transport },
+    );
+    expect(session?.accessToken).toBe("u-3");
+    expect(seen[0].code).toBe("code-7");
+    expect(seen[0].code_verifier).toBe(start.codeVerifier);
+    expect(loadPendingStart()).toBeNull();
+  });
+
+  it("refuses a callback with a mismatched or missing pending state", async () => {
+    const transport = vi.fn<LarkTransport>();
+    await expect(
+      completeLarkCallbackFromUrl(CFG_JSON, `${REDIRECT}?code=code-1&state=st`, { transport }),
+    ).rejects.toThrow(/No Lark sign-in is pending/);
+    const start = await createLarkOAuthStart("cli_test", REDIRECT);
+    savePendingStart(start);
+    await expect(
+      completeLarkCallbackFromUrl(CFG_JSON, `${REDIRECT}?code=code-1&state=other`, { transport }),
+    ).rejects.toThrow(/state did not match/);
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  it("surfaces an error callback instead of exchanging anything", async () => {
+    const start = await createLarkOAuthStart("cli_test", REDIRECT);
+    savePendingStart(start);
+    const transport = vi.fn<LarkTransport>();
+    await expect(
+      completeLarkCallbackFromUrl(
+        CFG_JSON,
+        `${REDIRECT}?error=access_denied&error_description=User%20said%20no&state=${start.state}`,
+        { transport },
+      ),
+    ).rejects.toThrow(/User said no/);
+    expect(transport).not.toHaveBeenCalled();
+  });
+});
+
+describe("toPublicLarkSession", () => {
+  it("emits exactly the four public fields", () => {
+    expect(toPublicLarkSession(storedSession())).toEqual({
+      accessToken: "u-1",
+      refreshToken: "ur-1",
+      openId: "ou_1",
+      name: "Nadia",
+    });
+    expect(Object.keys(toPublicLarkSession(storedSession())).sort()).toEqual([
+      "accessToken",
+      "name",
+      "openId",
+      "refreshToken",
+    ]);
+  });
+
+  it("maps a missing refresh token to an empty string, never null", () => {
+    expect(toPublicLarkSession(storedSession({ refreshToken: null })).refreshToken).toBe("");
+  });
+});
+
+describe("proxy exchange (no secret on the client)", () => {
+  it("omits client_secret when none is supplied and honours a host proxy URL", async () => {
+    const seen: Array<{ url: string; body: Record<string, any> }> = [];
+    const transport: LarkTransport = async (url, init) => {
+      if (url.startsWith("https://backend.test")) {
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (body) seen.push({ url, body });
+        if (url.endsWith("/exchange/")) {
+          return jsonResp({ code: 0, access_token: "u-p", refresh_token: "ur-p", expires_in: 7200 });
+        }
+        return jsonResp({ code: 0, data: { open_id: "ou_p", name: "Proxy" } });
+      }
+      throw new Error(`unexpected url ${url}`);
+    };
+    const session = await exchangeLarkCode(
+      {
+        appId: "cli_test",
+        tokenUrl: "https://backend.test/api/auth/lark/exchange/",
+        userInfoUrl: "https://backend.test/api/auth/lark/profile/",
+      },
+      "code-p",
+      REDIRECT,
+      "verifier-p",
+      { transport },
+    );
+    expect(seen[0].body).toEqual({
+      grant_type: "authorization_code",
+      client_id: "cli_test",
+      code: "code-p",
+      redirect_uri: REDIRECT,
+      code_verifier: "verifier-p",
+    });
+    expect(seen[0].body.client_secret).toBeUndefined();
+    expect(session.name).toBe("Proxy");
   });
 });

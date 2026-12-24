@@ -208,3 +208,54 @@ AI wrote ~95% of this code. Review in this order — cheap-to-review & high-risk
   - [ ] app/src/lib/pushDeepLink.ts — one comment reworded: the old comment
     spelled "#/chat", which the navMount route-literal test flags (baseline
     red). Drop if you prefer to fix that separately.
+
+* TODO P1 — Lark auth reconciliation: reviewed PR #31 against the hardening draft
+  - [ ] Verdict on PR #31 (freshoramabd-prog): the flow is right — real Lark
+    endpoints, PKCE S256, opt-in chat scopes, keyring store, injectable
+    transport — but it shipped no token lifecycle and two repo-law violations.
+  - [ ] Fixed — token lifecycle (app/src/lib/larkAuth.ts): refreshLarkSession,
+    ensureFreshLarkSession and scheduleLarkRefresh. Lark user_access_token
+    lives ~2h and the refresh token is SINGLE-USE; the PR stored it and never
+    spent it, so every session died at the 2h mark. Refresh is single-flight
+    per refresh token (a second concurrent POST would burn the single-use
+    token), rotates the stored token, keeps the old one when Lark omits a
+    replacement, and clears the store on 400/401/403 rather than leaving a
+    dead token behind. Timer armed 120s before expiry with a 1s floor so a
+    short TTL cannot spin.
+  - [ ] Fixed — rate limiting: HTTP 429 or Lark code 99991400 backs off
+    (Retry-After seconds or HTTP-date when present, else exponential 500ms
+    doubling) with a 3-retry cap; LarkAuthError carries retryAfterMs.
+  - [ ] Fixed — PKCE round-trip: the PR required a manual paste every time.
+    state + verifier now persist in sessionStorage across the redirect (10 min
+    TTL, deleted when spent, malformed entries dropped) and
+    completeLarkCallbackFromUrl finishes a callback already in the location.
+    The paste path stays for Tauri/emulator hosts.
+  - [ ] Fixed — brand law: the modal hard-coded fill="#ffffff"/"#000000",
+    bg-white and bg-black/55, which app.css forbids ("components never
+    hardcode colors"). The QR draws in currentColor on bg-surface; the
+    backdrop is bg-text/50.
+  - [ ] Fixed — dialog accessibility: roving tabindex + Arrow/Home/End on the
+    tablist, aria-controls/aria-labelledby wired to real tabpanels, a focus
+    trap, and focus restored to the opener on unmount (the PR had tabs and
+    Escape only).
+  - [ ] Fixed — secret handling: appSecret is optional; with a host backend
+    proxy (tokenUrl/userInfoUrl) the token request carries no client_secret,
+    so the secret need not ship in a desktop bundle. Remaining review point:
+    the direct path keeps Lark's own client_secret + PKCE requirement, which
+    is a public-client weakness Lark imposes — hosts should proxy tokenUrl.
+  - [ ] Fixed — gate: PR #31 left EXPECTED_PYTEST at 504 against 532 actual
+    and the emacs generator still emitted elisp that fails to parse (one
+    unescaped quote + one missing close paren). Both repaired; pins are
+    EXPECTED_PYTEST 532, EXPECTED_VITEST 708, EXPECTED_VITEST_FILES 58 and
+    AGENTS.md + docs/DEVGUIDE.md say 532 pytest / 708 vitest.
+  - [ ] Dropped from the draft branch: the QR-ticket polling, email/password
+    and /api/auth/token/refresh/ endpoints it invented. None exist in
+    plugin/ or the app config (the only auth endpoint is /api/auth/token/),
+    so they would have shipped as guaranteed 404s. Lark's own approval page
+    already covers QR / Google / email for a Lark account.
+  - [ ] app/src/lib/__tests__/larkAuth.test.ts (42) and
+    larkLoginModalMount.test.ts (17): the PR's 26 kept verbatim plus 33 for
+    refresh/rotation/single-flight, 120s scheduling, 429 + 99991400 backoff,
+    pending PKCE TTL, callback-from-URL, proxy exchange without a secret, and
+    the modal a11y/brand laws. Verify with:
+    cd app && npx vitest run src/lib/__tests__/larkAuth.test.ts src/lib/__tests__/larkLoginModalMount.test.ts --maxWorkers=1
