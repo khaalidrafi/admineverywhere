@@ -1,6 +1,11 @@
 from django.contrib import admin
 
-from .models import ChatMessage, LarkUserMapping
+from .models import ChatMessage, LarkUserMapping, TeamChatSettings
+
+
+@admin.register(TeamChatSettings)
+class TeamChatSettingsAdmin(admin.ModelAdmin):
+    list_display = ("lark_chat_id", "updated_by", "updated_at")
 
 
 @admin.register(LarkUserMapping)

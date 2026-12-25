@@ -9,6 +9,7 @@
    *  - Polls every 60s by default (and adapts to server next_poll_after_seconds).
    *  - Pauses polling while the tab is hidden; resumes only when cooldown elapsed.
    *  - Uses incremental after_id fetching so payloads stay small.
+   *  - Superusers can configure the active Lark group chat_id (oc_...) in-app.
    *  Direct deep-link route: #/chat.
    */
   import { onMount, tick } from "svelte";
@@ -28,6 +29,11 @@
     created_at: string;
   }
 
+  interface LarkChatOption {
+    chat_id: string;
+    name: string;
+  }
+
   const DEFAULT_POLL_MS = 60_000;
   const MIN_POLL_MS = 30_000;
 
@@ -42,6 +48,16 @@
   let lastFetchAt = 0;
   let pollDelayMs = DEFAULT_POLL_MS;
   let destroyed = false;
+
+  let activeChatId = $state("");
+  let chatSource = $state<"" | "database" | "env">("");
+  let canEditGroup = $state(false);
+  let settingsOpen = $state(false);
+  let groupDraft = $state("");
+  let savingGroup = $state(false);
+  let loadingGroups = $state(false);
+  let groupOptions = $state<LarkChatOption[]>([]);
+  let groupError = $state("");
 
   function chatUrl(path: string): string {
     const base = effectiveConfig().apiUrl.replace(/\/+$/, "");
@@ -85,6 +101,73 @@
         scheduleNextPoll(pollDelayMs);
       }
     }, Math.max(MIN_POLL_MS, delayMs));
+  }
+
+  async function loadSettings(withList = false) {
+    if (withList) loadingGroups = true;
+    groupError = "";
+    try {
+      const qs = withList ? "?list_chats=1" : "";
+      const resp = await fetch(chatUrl(`/chat/settings/${qs}`), {
+        headers: authHeaders(),
+      });
+      if (!resp.ok) {
+        if (withList) {
+          const body = await resp.json().catch(() => ({}));
+          groupError = Array.isArray(body?.errors)
+            ? body.errors.join("; ")
+            : body?.detail || `HTTP ${resp.status}`;
+        }
+        return;
+      }
+      const body = await resp.json().catch(() => ({}));
+      activeChatId = typeof body?.lark_chat_id === "string" ? body.lark_chat_id : "";
+      chatSource = body?.source === "database" || body?.source === "env" ? body.source : "";
+      canEditGroup = Boolean(body?.can_edit);
+      if (!settingsOpen) groupDraft = activeChatId;
+      if (Array.isArray(body?.chats)) {
+        groupOptions = body.chats.filter(
+          (c: unknown): c is LarkChatOption =>
+            Boolean(c && typeof (c as LarkChatOption).chat_id === "string"),
+        );
+      }
+    } catch (err) {
+      if (withList) {
+        groupError = err instanceof Error ? err.message : "Could not load Lark groups";
+      }
+    } finally {
+      loadingGroups = false;
+    }
+  }
+
+  async function saveGroup(nextChatId: string) {
+    savingGroup = true;
+    groupError = "";
+    try {
+      const resp = await fetch(chatUrl("/chat/settings/"), {
+        method: "PUT",
+        headers: authHeaders(true),
+        body: JSON.stringify({ lark_chat_id: nextChatId.trim() }),
+      });
+      const body = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        groupError = Array.isArray(body?.errors)
+          ? body.errors.join("; ")
+          : body?.detail || `HTTP ${resp.status}`;
+        return;
+      }
+      activeChatId = typeof body?.lark_chat_id === "string" ? body.lark_chat_id : "";
+      chatSource = body?.source === "database" || body?.source === "env" ? body.source : "";
+      groupDraft = activeChatId;
+      settingsOpen = false;
+      messages = [];
+      toast("success", activeChatId ? "Team chat group updated" : "Cleared saved chat group override");
+      await loadMessages(true, false);
+    } catch (err) {
+      groupError = err instanceof Error ? err.message : "Could not save chat group";
+    } finally {
+      savingGroup = false;
+    }
   }
 
   async function loadMessages(sync = true, quiet = false) {
@@ -177,6 +260,7 @@
   }
 
   onMount(() => {
+    void loadSettings(false);
     void loadMessages(true, false);
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
@@ -191,17 +275,102 @@
   <div class="mb-4 flex items-center justify-between gap-3">
     <div>
       <h1 class="text-2xl font-semibold">Team Chat</h1>
-      <p class="text-sm text-text/50">Shared team group messages</p>
+      <p class="text-sm text-text/50">
+        {#if activeChatId}
+          Lark group <code class="text-xs">{activeChatId}</code>{#if chatSource === "env"} (env){/if}
+        {:else}
+          Shared team group messages
+        {/if}
+      </p>
     </div>
-    <button
-      type="button"
-      class="btn btn-ghost px-3 py-1.5 text-xs"
-      disabled={syncing || loading}
-      onclick={() => loadMessages(true, false)}
-    >
-      <Icon name="refresh" size={14} /> Refresh
-    </button>
+    <div class="flex items-center gap-2">
+      {#if canEditGroup}
+        <button
+          type="button"
+          class="btn btn-ghost px-3 py-1.5 text-xs"
+          onclick={() => {
+            settingsOpen = !settingsOpen;
+            if (settingsOpen) groupDraft = activeChatId;
+          }}
+        >
+          Group
+        </button>
+      {/if}
+      <button
+        type="button"
+        class="btn btn-ghost px-3 py-1.5 text-xs"
+        disabled={syncing || loading}
+        onclick={() => loadMessages(true, false)}
+      >
+        <Icon name="refresh" size={14} /> Refresh
+      </button>
+    </div>
   </div>
+
+  {#if settingsOpen && canEditGroup}
+    <form
+      class="card mb-3 space-y-2.5 p-3"
+      onsubmit={(e) => {
+        e.preventDefault();
+        void saveGroup(groupDraft);
+      }}
+    >
+      <div class="flex items-center justify-between gap-2">
+        <label for="lark-chat-id-input" class="text-xs font-medium text-text/80">
+          Lark Group Chat ID (<code>oc_…</code>)
+        </label>
+        <button
+          type="button"
+          class="btn btn-ghost px-2.5 py-1 text-xs"
+          disabled={loadingGroups || savingGroup}
+          onclick={() => loadSettings(true)}
+        >
+          {loadingGroups ? "Loading…" : "Load groups"}
+        </button>
+      </div>
+      {#if groupOptions.length > 0}
+        <select
+          class="input text-sm"
+          aria-label="Choose a Lark group"
+          value={groupDraft}
+          onchange={(e) => {
+            groupDraft = (e.currentTarget as HTMLSelectElement).value;
+          }}
+        >
+          <option value="">Select a group…</option>
+          {#each groupOptions as opt (opt.chat_id)}
+            <option value={opt.chat_id}>{opt.name ? `${opt.name} (${opt.chat_id})` : opt.chat_id}</option>
+          {/each}
+        </select>
+      {/if}
+      <div class="flex flex-wrap items-center gap-2">
+        <input
+          id="lark-chat-id-input"
+          type="text"
+          class="input min-w-0 flex-1 text-sm"
+          placeholder="oc_..."
+          bind:value={groupDraft}
+          disabled={savingGroup}
+        />
+        <button type="submit" class="btn btn-primary px-3 py-1.5 text-xs" disabled={savingGroup}>
+          {savingGroup ? "Saving…" : "Save"}
+        </button>
+        {#if chatSource === "database"}
+          <button
+            type="button"
+            class="btn btn-ghost px-3 py-1.5 text-xs"
+            disabled={savingGroup}
+            onclick={() => saveGroup("")}
+          >
+            Clear
+          </button>
+        {/if}
+      </div>
+      {#if groupError}
+        <p class="text-xs text-error">{groupError}</p>
+      {/if}
+    </form>
+  {/if}
 
   {#if error}
     <div class="mb-3 flex items-center gap-2 rounded-lg border border-error-line bg-error/10 px-3 py-2 text-sm text-error">
@@ -214,6 +383,14 @@
     <div bind:this={scroller} class="flex-1 space-y-3 overflow-y-auto p-4">
       {#if loading}
         <p class="py-10 text-center text-sm text-text/50">Loading messages…</p>
+      {:else if !activeChatId && messages.length === 0}
+        <p class="py-10 text-center text-sm text-text/50">
+          {#if canEditGroup}
+            No Lark group selected yet. Click <strong>Group</strong> above to set a chat ID (<code>oc_…</code>).
+          {:else}
+            No Lark group configured yet. Ask a superuser to set the team chat group.
+          {/if}
+        </p>
       {:else if messages.length === 0}
         <p class="py-10 text-center text-sm text-text/40">No messages yet. Start the conversation below.</p>
       {:else}

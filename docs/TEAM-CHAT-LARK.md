@@ -47,11 +47,28 @@ To stay well within Lark Starter plan OpenAPI request limits:
    private secrets store:
    - `LARK_APP_ID`
    - `LARK_APP_SECRET`
-   - `LARK_CHAT_ID`
+   - `LARK_CHAT_ID` (optional fallback if set in the app UI / DB)
    - Optional: `LARK_BASE_URL` (defaults to `https://open.larksuite.com`)
    - Optional: `LARK_SYNC_MIN_INTERVAL_SECONDS` (default `60`)
    - Optional: `LARK_SYNC_PAGE_SIZE` (default `20`, max `50`)
    - Optional: `LARK_BACKOFF_SECONDS` (default `120`)
+
+## Choosing the Lark Chat Group
+
+Superusers can set or change the active Lark group (`oc_...`) directly inside
+the admin app (`#/chat` → **Group** button), in Django admin
+(`TeamChatSettings`), or via the HTTP API:
+
+- `GET /chat/settings/` (staff): returns `lark_chat_id`, `source`
+  (`"database"`, `"env"`, or `""`), `can_edit`, and `updated_at`. Pass
+  `?list_chats=1` (superuser only) to fetch groups the bot belongs to using the
+  existing `im:chat:read` scope.
+- `PUT /chat/settings/` (superuser only): saves `{"lark_chat_id": "oc_..."}` to
+  the singleton `TeamChatSettings` row (`pk=1`). Send `{"lark_chat_id": ""}` to
+  clear the database override and fall back to `LARK_CHAT_ID`.
+
+Precedence: `TeamChatSettings` (database) overrides `LARK_CHAT_ID` (Django
+settings / environment variable).
 
 ## Staff User Mapping (`ou_...`)
 

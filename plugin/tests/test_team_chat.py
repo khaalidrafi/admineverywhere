@@ -8,7 +8,7 @@ from django.test import RequestFactory, override_settings
 from rest_framework.authtoken.models import Token
 
 from admineverywhere.team_chat import lark_client, views
-from admineverywhere.team_chat.models import ChatMessage, LarkUserMapping
+from admineverywhere.team_chat.models import ChatMessage, LarkUserMapping, TeamChatSettings
 
 EXPECTED_SCOPES = (
     "im:message:send_as_bot",
@@ -22,8 +22,9 @@ EXPECTED_SCOPES = (
 
 
 class _StubLarkClient:
-    def __init__(self, items=None, fail_rate_limit=False):
+    def __init__(self, items=None, chats=None, fail_rate_limit=False):
         self.items = items or []
+        self.chats = chats or []
         self.fail_rate_limit = fail_rate_limit
         self.sent = []
         self.list_calls = []
@@ -34,6 +35,11 @@ class _StubLarkClient:
         self.sent.append((chat_id, text))
         return {"code": 0, "data": {"message_id": f"om_sent_{len(self.sent)}"}}
 
+    def list_chats(self, page_size=20, page_token=None):
+        if self.fail_rate_limit:
+            raise lark_client.LarkRateLimitError("rate limited")
+        return {"code": 0, "data": {"items": self.chats, "has_more": False}}
+
     def list_messages(self, chat_id, page_size=20, start_time=None, page_token=None):
         self.list_calls.append({"chat_id": chat_id, "page_size": page_size, "start_time": start_time})
         if self.fail_rate_limit:
@@ -41,13 +47,19 @@ class _StubLarkClient:
         return {"code": 0, "data": {"items": self.items, "has_more": False}}
 
 
-def _make_user(username, *, is_staff=True, first_name="", last_name=""):
+def _make_user(username, *, is_staff=True, is_superuser=False, first_name="", last_name=""):
     User = get_user_model()
     user, _ = User.objects.get_or_create(
         username=username,
-        defaults={"is_staff": is_staff, "first_name": first_name, "last_name": last_name},
+        defaults={
+            "is_staff": is_staff,
+            "is_superuser": is_superuser,
+            "first_name": first_name,
+            "last_name": last_name,
+        },
     )
     user.is_staff = is_staff
+    user.is_superuser = is_superuser
     user.first_name = first_name
     user.last_name = last_name
     user.save()
@@ -59,6 +71,7 @@ def _cleanup():
     cache.clear()
     ChatMessage.objects.all().delete()
     LarkUserMapping.objects.all().delete()
+    TeamChatSettings.objects.all().delete()
 
 
 def test_required_scopes_match_exact_seven():
@@ -174,3 +187,71 @@ def test_mapping_view_validates_open_id_prefix():
     ok = views.mapping_view(rf.put("/chat/mapping/", data=json.dumps({"lark_open_id": "ou_carol999", "display_name": "Carol"}), content_type="application/json", HTTP_AUTHORIZATION=f"Token {token}"))
     assert ok.status_code == 200
     assert json.loads(ok.content)["user_id"] == staff.pk
+
+
+@override_settings(LARK_CHAT_ID="oc_env_default")
+def test_configured_chat_id_prefers_db_and_falls_back_to_env():
+    _cleanup()
+    assert lark_client.configured_chat_id() == "oc_env_default"
+    assert lark_client.configured_chat_source() == "env"
+
+    TeamChatSettings.objects.create(pk=1, lark_chat_id="oc_db_override")
+    assert lark_client.configured_chat_id() == "oc_db_override"
+    assert lark_client.configured_chat_source() == "database"
+
+    TeamChatSettings.objects.filter(pk=1).update(lark_chat_id="")
+    assert lark_client.configured_chat_id() == "oc_env_default"
+    assert lark_client.configured_chat_source() == "env"
+
+
+@override_settings(LARK_CHAT_ID="oc_env_fallback")
+def test_settings_view_auth_and_validation():
+    _cleanup()
+    _, staff_token = _make_user("staff_s", is_staff=True, is_superuser=False)
+    _, super_token = _make_user("super_s", is_staff=True, is_superuser=True)
+    rf = RequestFactory()
+    stub = _StubLarkClient(chats=[{"chat_id": "oc_ops_1", "name": "Ops"}])
+
+    assert views.settings_view(rf.get("/chat/settings/")).status_code == 401
+    staff_get = views.settings_view(rf.get("/chat/settings/", HTTP_AUTHORIZATION=f"Token {staff_token}"))
+    assert staff_get.status_code == 200
+    assert json.loads(staff_get.content)["can_edit"] is False
+
+    assert views.settings_view(rf.get("/chat/settings/?list_chats=1", HTTP_AUTHORIZATION=f"Token {staff_token}"), lark_factory=lambda: stub).status_code == 403
+    assert views.settings_view(rf.put("/chat/settings/", data=json.dumps({"lark_chat_id": "oc_x"}), content_type="application/json", HTTP_AUTHORIZATION=f"Token {staff_token}")).status_code == 403
+
+    super_list = views.settings_view(rf.get("/chat/settings/?list_chats=1", HTTP_AUTHORIZATION=f"Token {super_token}"), lark_factory=lambda: stub)
+    assert super_list.status_code == 200
+    assert json.loads(super_list.content)["chats"] == [{"chat_id": "oc_ops_1", "name": "Ops"}]
+
+    assert views.settings_view(rf.put("/chat/settings/", data=json.dumps({"lark_chat_id": "bad_id"}), content_type="application/json", HTTP_AUTHORIZATION=f"Token {super_token}")).status_code == 400
+    assert views.settings_view(rf.put("/chat/settings/", data=json.dumps({"lark_chat_id": "oc_bad space"}), content_type="application/json", HTTP_AUTHORIZATION=f"Token {super_token}")).status_code == 400
+
+
+@override_settings(LARK_CHAT_ID="oc_initial")
+def test_settings_view_updates_messages_view_target_chat():
+    _cleanup()
+    _, super_token = _make_user("super_msg", is_staff=True, is_superuser=True, first_name="Sam", last_name="Bo")
+    stub = _StubLarkClient()
+    rf = RequestFactory()
+
+    put = views.settings_view(
+        rf.put("/chat/settings/", data=json.dumps({"lark_chat_id": "oc_chosen_group"}), content_type="application/json", HTTP_AUTHORIZATION=f"Token {super_token}")
+    )
+    assert put.status_code == 200
+    assert json.loads(put.content)["lark_chat_id"] == "oc_chosen_group"
+    assert json.loads(put.content)["source"] == "database"
+
+    post = views.messages_view(
+        rf.post("/chat/messages/", data=json.dumps({"text": "Hi"}), content_type="application/json", HTTP_AUTHORIZATION=f"Token {super_token}"),
+        lark_factory=lambda: stub,
+    )
+    assert post.status_code == 201
+    assert stub.sent == [("oc_chosen_group", "Sam Bo: Hi")]
+
+    clear = views.settings_view(
+        rf.put("/chat/settings/", data=json.dumps({"lark_chat_id": ""}), content_type="application/json", HTTP_AUTHORIZATION=f"Token {super_token}")
+    )
+    assert clear.status_code == 200
+    assert json.loads(clear.content)["lark_chat_id"] == "oc_initial"
+    assert json.loads(clear.content)["source"] == "env"
