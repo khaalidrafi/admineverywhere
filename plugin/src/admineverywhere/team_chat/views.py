@@ -11,7 +11,7 @@ from django.views.decorators.csrf import csrf_exempt
 from admineverywhere.views import _resolve_user
 
 from . import lark_client
-from .models import ChatMessage, LarkUserMapping
+from .models import ChatMessage, LarkUserMapping, TeamChatSettings
 
 
 def _serialize_message(msg: ChatMessage) -> dict:
@@ -116,6 +116,69 @@ def messages_view(request, lark_factory=None, on_message_notify=None):
         if callable(on_message_notify):
             on_message_notify(msg)
         return JsonResponse(_serialize_message(msg), status=201)
+
+    return JsonResponse({"errors": [f"method {request.method} not allowed"]}, status=405)
+
+
+@csrf_exempt
+def settings_view(request, lark_factory=None):
+    """GET: read active Lark chat group. PUT: superuser sets or clears DB override."""
+    user, err = _require_staff(request)
+    if err is not None:
+        return err
+
+    if request.method == "GET":
+        row = TeamChatSettings.objects.filter(pk=1).first()
+        body = {
+            "lark_chat_id": lark_client.configured_chat_id(),
+            "source": lark_client.configured_chat_source(),
+            "can_edit": bool(user.is_superuser),
+            "updated_at": row.updated_at.isoformat() if row else None,
+        }
+        if request.GET.get("list_chats") == "1":
+            if not user.is_superuser:
+                return JsonResponse({"errors": ["only superusers may list Lark chats"]}, status=403)
+            client = lark_factory() if callable(lark_factory) else lark_client.LarkClient()
+            try:
+                resp = client.list_chats()
+            except lark_client.LarkRateLimitError as exc:
+                return JsonResponse({"errors": [str(exc)]}, status=429)
+            except RuntimeError as exc:
+                return JsonResponse({"errors": [str(exc)]}, status=502)
+            items = (resp.get("data") or {}).get("items") or []
+            body["chats"] = [
+                {
+                    "chat_id": str(item.get("chat_id") or "").strip(),
+                    "name": str(item.get("name") or "").strip(),
+                }
+                for item in items
+                if str(item.get("chat_id") or "").strip()
+            ]
+        return JsonResponse(body)
+
+    if request.method == "PUT":
+        if not user.is_superuser:
+            return JsonResponse({"errors": ["only superusers may change the team chat group"]}, status=403)
+        try:
+            payload = json.loads(request.body or b"{}")
+        except (ValueError, UnicodeDecodeError):
+            return JsonResponse({"errors": ["invalid JSON body"]}, status=400)
+        chat_id = str(payload.get("lark_chat_id") or "").strip()
+        if chat_id:
+            if not chat_id.startswith("oc_"):
+                return JsonResponse({"errors": ["lark_chat_id must start with 'oc_'"]}, status=400)
+            if len(chat_id) > 128 or any(ch.isspace() for ch in chat_id):
+                return JsonResponse({"errors": ["invalid lark_chat_id format"]}, status=400)
+        row, _ = TeamChatSettings.objects.update_or_create(
+            pk=1,
+            defaults={"lark_chat_id": chat_id, "updated_by": user},
+        )
+        return JsonResponse({
+            "lark_chat_id": lark_client.configured_chat_id(),
+            "source": lark_client.configured_chat_source(),
+            "can_edit": True,
+            "updated_at": row.updated_at.isoformat(),
+        })
 
     return JsonResponse({"errors": [f"method {request.method} not allowed"]}, status=405)
 

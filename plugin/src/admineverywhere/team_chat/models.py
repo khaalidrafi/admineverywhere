@@ -6,6 +6,27 @@ from django.db import models
 from django.utils import timezone
 
 
+class TeamChatSettings(models.Model):
+    """Singleton-style (pk=1) runtime settings for the shared Lark team group."""
+
+    lark_chat_id = models.CharField(max_length=128, blank=True, default="")
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="+",
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "Team chat settings"
+        verbose_name_plural = "Team chat settings"
+
+    def __str__(self) -> str:
+        return f"Lark chat group: {self.lark_chat_id or '(unset)'}"
+
+
 class LarkUserMapping(models.Model):
     """Maps a Django staff user to their Lark open_id (ou_...)."""
 

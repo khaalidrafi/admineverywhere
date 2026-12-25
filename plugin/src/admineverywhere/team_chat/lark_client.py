@@ -33,8 +33,9 @@ from datetime import datetime, timezone as dt_timezone
 
 from django.conf import settings
 from django.core.cache import cache
+from django.db import OperationalError, ProgrammingError
 
-from .models import ChatMessage, LarkUserMapping
+from .models import ChatMessage, LarkUserMapping, TeamChatSettings
 
 DEFAULT_API_BASE = "https://open.larksuite.com"
 DEFAULT_SYNC_MIN_INTERVAL_SECONDS = 60
@@ -77,8 +78,30 @@ def api_base() -> str:
     return _cfg("LARK_BASE_URL", DEFAULT_API_BASE).rstrip("/")
 
 
+def _db_chat_id() -> str:
+    try:
+        val = (
+            TeamChatSettings.objects.filter(pk=1)
+            .values_list("lark_chat_id", flat=True)
+            .first()
+        )
+        return str(val or "").strip()
+    except (OperationalError, ProgrammingError):
+        return ""
+
+
+def configured_chat_source() -> str:
+    """Return 'database', 'env', or '' indicating where the active chat group is set."""
+    if _db_chat_id():
+        return "database"
+    if _cfg("LARK_CHAT_ID", ""):
+        return "env"
+    return ""
+
+
 def configured_chat_id() -> str:
-    return _cfg("LARK_CHAT_ID", "")
+    """Return the active Lark group chat_id (DB override first, else LARK_CHAT_ID)."""
+    return _db_chat_id() or _cfg("LARK_CHAT_ID", "")
 
 
 def sync_min_interval_seconds() -> int:
@@ -212,6 +235,13 @@ class LarkClient:
             },
             headers=self._auth_headers(),
         )
+
+    def list_chats(self, page_size: int = 20, page_token: str | None = None) -> dict:
+        params = {"page_size": str(max(1, min(int(page_size), 100)))}
+        if page_token:
+            params["page_token"] = page_token
+        url = f"{self.base_url}/open-apis/im/v1/chats?{urllib.parse.urlencode(params)}"
+        return _http_json("GET", url, headers=self._auth_headers())
 
     def list_messages(self, chat_id: str, page_size: int = DEFAULT_SYNC_PAGE_SIZE,
                       start_time: str | None = None,
