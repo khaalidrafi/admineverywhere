@@ -7,6 +7,7 @@ processes without requiring Redis. Hosts may replace it by setting
 """
 from __future__ import annotations
 
+import hashlib
 from datetime import timedelta
 
 from django.conf import settings
@@ -36,7 +37,7 @@ def allow(bucket: str, limit: int, window_seconds: int) -> bool:
 
     now = timezone.now()
     expires = now + timedelta(seconds=window_seconds)
-    bucket_key = bucket[:191]
+    bucket_key = bucket if len(bucket) <= 191 else f"sha256:{hashlib.sha256(bucket.encode('utf-8')).hexdigest()}"
     with transaction.atomic():
         row, created = McpOAuthRateLimit.objects.select_for_update().get_or_create(
             bucket=bucket_key,

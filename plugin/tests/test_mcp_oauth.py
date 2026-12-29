@@ -647,3 +647,74 @@ def test_code_replay_and_wrong_pkce_rejected(users):
             "redirect_uri": CLAUDE_CB, "code": code, "code_verifier": verifier,
         })
         assert replay.status_code == 400
+def test_xff_ignored_by_default_and_long_ratelimit_bucket_hashed():
+    c = Client()
+    with override_settings(**_oauth_settings(MCP_OAUTH_REGISTER_RATE_LIMIT=1)):
+        r1 = c.post(
+            "/oauth/register",
+            data=json.dumps({"client_name": "A", "redirect_uris": [CLAUDE_CB]}),
+            content_type="application/json",
+            HTTP_X_FORWARDED_FOR="1.1.1.1",
+        )
+        assert r1.status_code == 201
+        # Spoofed X-Forwarded-For must not bypass IP limit when trust flag is False
+        r2 = c.post(
+            "/oauth/register",
+            data=json.dumps({"client_name": "B", "redirect_uris": [CLAUDE_CB]}),
+            content_type="application/json",
+            HTTP_X_FORWARDED_FOR="2.2.2.2",
+        )
+        assert r2.status_code == 429
+    with override_settings(**_oauth_settings(
+        MCP_OAUTH_REGISTER_RATE_LIMIT=1,
+        MCP_OAUTH_TRUST_X_FORWARDED_FOR=True,
+    )):
+        r3 = c.post(
+            "/oauth/register",
+            data=json.dumps({"client_name": "C", "redirect_uris": [CLAUDE_CB]}),
+            content_type="application/json",
+            HTTP_X_FORWARDED_FOR="9.9.9.9",
+        )
+        assert r3.status_code == 201
+    # Overlong distinct buckets hash separately without colliding or exceeding 191 chars
+    long_a = "login:user:" + ("a" * 200) + "-one"
+    long_b = "login:user:" + ("a" * 200) + "-two"
+    assert ratelimit.allow(long_a, 1, 60) is True
+    assert ratelimit.allow(long_a, 1, 60) is False
+    assert ratelimit.allow(long_b, 1, 60) is True
+
+
+def test_authorize_rejects_oversized_code_challenge_and_scope():
+    c = Client()
+    with override_settings(**_oauth_settings()), mock.patch.dict(os.environ, AGENT_ENV):
+        cid = _register(c, [CLAUDE_CB]).json()["client_id"]
+        bad_scope = c.get("/oauth/authorize", {
+            "client_id": cid,
+            "redirect_uri": CLAUDE_CB,
+            "response_type": "code",
+            "scope": "x" * 256,
+            "code_challenge": "a" * 43,
+            "code_challenge_method": "S256",
+            "resource": RESOURCE_URL,
+        })
+        assert bad_scope.status_code == 302
+        assert "invalid_scope" in bad_scope["Location"]
+        bad_ch = c.get("/oauth/authorize", {
+            "client_id": cid,
+            "redirect_uri": CLAUDE_CB,
+            "response_type": "code",
+            "scope": "mcp",
+            "code_challenge": "c" * 129,
+            "code_challenge_method": "S256",
+            "resource": RESOURCE_URL,
+        })
+        assert bad_ch.status_code == 302
+        assert "invalid_request" in bad_ch["Location"]
+
+
+def test_make_django_mcp_view_validates_api_host():
+    from admineverywhere.mcp_oauth.views import make_django_mcp_view
+    with pytest.raises(ValueError):
+        make_django_mcp_view(tools=[], api_host="http://insecure.example.com")
+    with pytest.raises(ValueError):
+        make_django_mcp_view(tools=[], api_host="https://admin.example.com/path")

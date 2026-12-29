@@ -27,6 +27,7 @@ import secrets
 from datetime import timedelta
 from urllib.parse import urlencode, urlparse
 
+from django.conf import settings
 from django.contrib.auth import authenticate
 from django.db import transaction
 from django.http import HttpResponse, HttpResponseRedirect, JsonResponse
@@ -58,9 +59,10 @@ def _b64url_sha256(value: str) -> str:
 
 
 def _client_ip(request) -> str:
-    xff = (request.META.get("HTTP_X_FORWARDED_FOR") or "").strip()
-    if xff:
-        return xff.split(",")[0].strip()
+    if bool(getattr(settings, "MCP_OAUTH_TRUST_X_FORWARDED_FOR", False)):
+        xff = (request.META.get("HTTP_X_FORWARDED_FOR") or "").strip()
+        if xff:
+            return xff.split(",")[0].strip()
     return (request.META.get("REMOTE_ADDR") or "unknown").strip()
 
 
@@ -410,9 +412,9 @@ def register_client(request):
                           methods="POST, OPTIONS", origin=origin)
 
     redirect_uris = data.get("redirect_uris")
-    if not isinstance(redirect_uris, list) or not redirect_uris:
+    if not isinstance(redirect_uris, list) or not redirect_uris or len(redirect_uris) > 20:
         return _cors_json(
-            {"error": "invalid_redirect_uri", "error_description": "Provide a non-empty redirect_uris list."},
+            {"error": "invalid_redirect_uri", "error_description": "Provide 1 to 20 redirect_uris."},
             request=request, status=400, methods="POST, OPTIONS", origin=origin,
         )
     if not all(config.is_allowed_redirect_uri(u) for u in redirect_uris):
@@ -486,6 +488,10 @@ def authorize(request):
         return HttpResponse("redirect_uri is not allowed for this client.", status=400)
     if response_type != "code":
         return _error_redirect(redirect_uri, "unsupported_response_type", "Only response_type=code is supported.", state)
+    if len(scope) > 255:
+        return _error_redirect(redirect_uri, "invalid_scope", "scope exceeds maximum length.", state)
+    if len(code_challenge) > 128:
+        return _error_redirect(redirect_uri, "invalid_request", "code_challenge exceeds maximum length.", state)
 
     canonical_resource = config.resource_url(request)
     # D8: reject resource values that do not exactly match this MCP server.
@@ -880,10 +886,12 @@ def make_django_mcp_view(
     handling to the generated Streamable HTTP handler (B, D9, D10).
     """
     from admineverywhere import mcp_gen
+    from admineverywhere.branding import normalize_api_host
 
+    normalized_api_host = normalize_api_host(api_host)
     rendered = mcp_gen.render_http_server(
         tools=tools,
-        api_host=api_host,
+        api_host=normalized_api_host,
         server_name=server_name,
         version=server_version,
         allowed_tool_names=allowed_tool_names,

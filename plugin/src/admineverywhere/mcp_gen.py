@@ -448,11 +448,11 @@ def render_server(tools: list, resources: list, api_host: str, server_name: str,
     return (_STDIO_TEMPLATE
             .replace("__RESOURCES_JSON__", repr(resources))
             .replace("__TOOLS_JSON__", repr(tools))
-            .replace("__API_HOST__", api_host)
-            .replace("__SERVER_NAME__", server_name)
-            .replace("__TOKEN_ENV__", token_env)
-            .replace("__VERSION__", version)
-            .replace("__PROTOCOL__", "2024-11-05"))
+            .replace('"__API_HOST__"', json.dumps(api_host))
+            .replace('"__SERVER_NAME__"', json.dumps(server_name))
+            .replace('"__TOKEN_ENV__"', json.dumps(token_env))
+            .replace('"__VERSION__"', json.dumps(version))
+            .replace('"__PROTOCOL__"', json.dumps("2024-11-05")))
 
 
 def render_http_server(
@@ -469,7 +469,7 @@ def render_http_server(
     return (_HTTP_TEMPLATE
             .replace("__TOOLS_JSON__", tools_literal)
             .replace("__ALLOWED_TOOL_NAMES_JSON__", allow_literal)
-            .replace("__API_HOST__", api_host)
-            .replace("__SERVER_NAME__", server_name)
-            .replace("__ATTRIBUTION_HEADER__", attribution_header)
-            .replace("__VERSION__", version))
+            .replace('"__API_HOST__"', json.dumps(api_host))
+            .replace('"__SERVER_NAME__"', json.dumps(server_name))
+            .replace('"__ATTRIBUTION_HEADER__"', json.dumps(attribution_header))
+            .replace('"__VERSION__"', json.dumps(version)))
