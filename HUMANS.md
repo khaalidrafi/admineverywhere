@@ -41,7 +41,7 @@ Layout:
 
 | Path | What it is |
 |---|---|
-| `plugin/src/admineverywhere/` | The Django plugin source (branding, schema tooling, agent embed, runtime API). The `.md` files beside the code are living design docs (rbac, custom-actions, django-parity, order-lifecycle...) — read the relevant one before touching that area. |
+| `plugin/src/admineverywhere/` | The Django plugin source (branding, schema tooling, optional `mcp_oauth` app, stdio/HTTP `build_mcp`, runtime API). The `.md` files beside the code are living design docs (rbac, custom-actions, django-parity, order-lifecycle...) — read the relevant one before touching that area. |
 | `plugin/tests/` | The plugin's Python test suite. |
 | `app/src/` | The Svelte 5 client: `pages/`, `components/`, `widgets/`, `actions/`, `ai/` (the assistant), `onboarding/`, `lib/`. |
 | `app/brands/` | Brand definitions (e.g. `minimal-light/brand.json`). |
@@ -105,6 +105,25 @@ brand-agnostic: no product name, no palette literal, no baked-in app id.
   `vbscript:`, `file:`), state checks use constant-time compare, and the modal
   completes a redirect callback before minting a new pending PKCE state, then
   strips OAuth query params from `location`.
+
+## MCP OAuth & Streamable HTTP
+
+- **Optional Django app (`admineverywhere.mcp_oauth`)**: provides RFC 9728 /
+  RFC 8414 discovery (`/.well-known/oauth-protected-resource/mcp`,
+  `/.well-known/oauth-authorization-server`), DCR (`/oauth/register`), PKCE S256
+  authorization (`/oauth/authorize`), token issuance/refresh (`/oauth/token`),
+  revocation (`/oauth/revoke`), and staff connection revocation
+  (`/oauth/connections/`).
+- **Host invariants**: production (`DEBUG=False`) requires `MCP_PUBLIC_URL`
+  (`https://`); resource checks use exact `https://<host>/mcp` with no trailing
+  slash; agent API tokens are selected strictly by validated `callback_host`
+  (`MCP_OAUTH_AGENT_TOKEN_MAP`), never `client_name`; `X-Forwarded-For` is
+  ignored unless `MCP_OAUTH_TRUST_X_FORWARDED_FOR=True`; ordinary staff DRF
+  tokens are rejected on `/mcp`.
+- **Streamable HTTP (`build_mcp --transport http`)**: `schema_resources.build_tools_from_openapi`
+  derives typed schemas and annotations directly from OpenAPI; `mcp_gen.render_http_server`
+  offers MCP versions `2025-11-25`, `2025-06-18`, and `2025-03-26`, validates
+  `Origin`, and forwards tool calls over HTTPS using `normalize_api_host`.
 
 ## Developing
 

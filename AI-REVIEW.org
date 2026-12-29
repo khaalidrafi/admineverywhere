@@ -298,3 +298,28 @@ AI wrote ~95% of this code. Review in this order — cheap-to-review & high-risk
     `334 pytest` lines at `AGENTS.md:205` and `docs/DEVGUIDE.md:168`, 3 symbol
     line-drift citations in `docs/DEVGUIDE.md`, and PEP 604 `X | None` annotations
     in `scripts/configure_android_brand.py`.
+
+* TODO P0 — MCP OAuth and branch cleanup audit (ai/mcp-oauth--gh_google merged into ai/main)
+  - [ ] Fixed — client IP spoofing and bucket overflow (mcp_oauth/views.py, ratelimit.py):
+    `_client_ip()` no longer trusts `X-Forwarded-For` unless
+    `MCP_OAUTH_TRUST_X_FORWARDED_FOR=True`, preventing unauthenticated rate-limit
+    bypass on `/oauth/register` and `/oauth/authorize`. Overlong rate-limit keys
+    (>191 chars) now hash with SHA-256 instead of prefix-truncating.
+  - [ ] Fixed — input bounds and view validation (mcp_oauth/views.py, mcp_gen.py):
+    `authorize` rejects `scope` > 255 and `code_challenge` > 128 via OAuth error
+    redirects; `register_client` caps `redirect_uris` at 20 items;
+    `make_django_mcp_view` validates `api_host` with `normalize_api_host()`;
+    `mcp_gen.py` quotes generated template constants using `json.dumps()`.
+  - [ ] Resolved branches: confirmed 7 pre-existing remote branches
+    (`ai/direct-lark-auth--df_workbuddy`, `ai/team-chat-fcm-media--gh_google`,
+    `ai/team-chat-group-setting--gh_gemini`, `ai/agent-embed`,
+    `ai/django-admin-parity--gf_z.ai`, `ai/doe-commit-hygiene`, `ai/lead-ops`)
+    were already landed in `ai/main` (identical trees for pre-rewrite tips),
+    merged `ai/mcp-oauth--gh_google`, and deleted non-main branches.
+  - [ ] Tests and pins: added 3 regressions in `plugin/tests/test_mcp_oauth.py`
+    (17 total; 4 in `test_mcp_http.py`); bumped `EXPECTED_PYTEST` from 535 to 556
+    in `scripts/landing_gate.py`, `AGENTS.md`, and `docs/DEVGUIDE.md`.
+    Status: `pytest` (556) and `vitest` (717) are UNVERIFIED locally (`pytest`
+    is not installed in container and global AGENTS.md forbids local `npm install`).
+    Verify via GitHub Actions CI after fixing the `AE_PAT` secret in `ae-gate`
+    or running `scripts/landing_gate.py` in the CI runner environment.
